@@ -42,6 +42,7 @@
 - **音量固定**：自動預留音量空間，切換風格、開關 EQ 音量都一樣，比較音質才公平，也不會破音
 - **空間感**：聲場寬度、交叉饋送（真人頭部量測算出前方喇叭繞過頭的聲音，人聲音色不變）、虛擬喇叭、分離度外掛、環繞（把環境音移到身邊側後方的虛擬喇叭）、錄音室／音樂廳殘響、左右平衡＋測試音
 - **聽喇叭**：一鍵設好虛擬喇叭、分離度、環繞、不刺耳，換風格時跟風格融合；虛擬喇叭＋分離度時自動「直接擺位」——每個頻率的主要聲音照它的位置直接套那個方向的頭部量測，不再靠兩顆喇叭湊出中間的樂器；虛擬喇叭可以放在錄音室或小房間（近場喇叭在書桌上 0.8 m 外）
+- **AI 人聲**（選用，要 NVIDIA 顯示卡）：本機的 BS-RoFormer 模型把人聲和樂器分開——人聲大小、去人聲、分離度、聽喇叭都改用 AI 分的人聲；聽喇叭還能開「舞台」（鼓、貝斯、吉他、鋼琴各自擺）。有把握才拉（混進人聲的樂器少）、人聲高度、亮暗、兩種模型；影片、遊戲在出聲時自動暫停。要用時才下載（PyTorch 約 3 GB＋模型約 1.5 GB），隨時可以移除
 - **動態處理**：不刺耳只壓突出的刺耳聲（一下就壓、慢慢放，不會糊、不會糙）；射擊遊戲壓爆炸、槍聲，把腳步拉上來（不會破音）
 - **個人化**：4 分鐘的高頻校正（找出你耳朵特有的峰谷，重測會一起平均）、3 分鐘的左右耳對齊（補兩邊的大小差，人聲結像集中在正中間）、用你自己的歌盲聽找出喜歡的低音高音量、挑最適合你的頭型
 - **常駐右下角**：按 X 收到小圖示，EQ、快捷鍵、自動切換裝置照常運作；右鍵選單開關 EQ、換風格
@@ -140,6 +141,7 @@ iPhone 不允許任何 App 改其他 App（例如 Tidal）的聲音，所以網�
 | 安裝精靈 | `python installer/build.py v1.2.3`（需要 Inno Setup 6，加 `--test` 做測試用安裝檔） |
 | Android APK | `python android/gen_data.py`（從電腦版匯出風格資料），再執行 `android/build_apk.ps1`（需要 JDK 17、Android SDK 35，不用 Gradle） |
 | 檢查（CI 同款） | `python tools/check.py` |
+| 人聲高度資料 | `python tools/人聲高度資料.py <放完整頭部量測的殘響資料夾>` → `殘響/頭部/人聲高度.npz` |
 | 重新模擬殘響 | `python tools/殘響模擬.py`（需要 PyTorch，建議 NVIDIA 顯示卡；每個房間幾分鐘） |
 | 重算真人頭型 | `python tools/殘響模擬.py --head H3,H4,…,H20 studio`（幾個頭一起算，房間只算一次；頭部量測檔要先用 `--heads <SADIE II 解壓資料夾>` 轉好） |
 
@@ -150,4 +152,5 @@ iPhone 不允許任何 App 改其他 App（例如 Tidal）的聲音，所以網�
 
 MIT，詳見 [LICENSE](LICENSE)。耳機校正資料來自 [AutoEQ](https://github.com/jaakkopasanen/AutoEq)（MIT），
 等化器核心是 [Equalizer APO](https://sourceforge.net/projects/equalizerapo/)。
+AI 人聲的模型程式碼來自 [lucidrains/BS-RoFormer](https://github.com/lucidrains/BS-RoFormer) 和 [ZFTurbo/Music-Source-Separation-Training](https://github.com/ZFTurbo/Music-Source-Separation-Training)（MIT，見 `AI人聲/bs_roformer/LICENSE`）；模型不在專案裡，使用者按「安裝」時才從原作者公開的地方下載，各自的使用條款以原頁面為準：viperx BS-RoFormer（[UVR 模型庫](https://github.com/TRvlvr/model_repo)）、[unwa BS-RoFormer Resurrection](https://huggingface.co/pcunwa/BS-Roformer-Resurrection)、[BS-RoFormer SW](https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed)。
 頭部量測來自 University of York 的 [SADIE II 資料庫](https://www.york.ac.uk/sadie-project/database.html)（Neumann KU100 和 18 位真人 H3–H20，Apache 2.0；Armstrong 等 2018），用在 `殘響/hrtf30.npy`、`殘響/頭部/` 和模擬好的房間檔；真人的量測經過左右對稱化。

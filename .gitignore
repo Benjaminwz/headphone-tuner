@@ -9,3 +9,10 @@ installer/dist/
 android/build/
 android/release.keystore
 android/signing.txt
+AI人聲/*.ckpt
+AI人聲/*.part
+AI人聲/bs_roformer_sw/
+AI人聲/bs_roformer_resurrection/
+AI人聲/*.json
+AI人聲/*.log*
+AI人聲/安裝紀錄.txt

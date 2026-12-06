@@ -55,6 +55,7 @@
 #include <cstring>
 #include <cwchar>
 #include <vector>
+#include <xmmintrin.h>
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -146,16 +147,25 @@ const double kMsSec = 0.008;
 // ② 鼓：打擊聲在頻率上是平的一片、時間上很短；人聲是一條一條的泛音、時間上連續 → 中值濾波分開（Fitzgerald 2010 HPSS）：
 //    時間中值 H（只用這一格和之前的幾格，不加延遲）、頻率中值 P，拿 H²/(H²＋P²)
 const int kVocNhMax = 15;
-// AI 人聲（mode 6、ai＝1、dly＝秒；公開版的調音台還沒用到）：本機另外跑的 AI 程式（例如 BS-RoFormer、用顯示卡）分得準很多，但要看到
+// AI 人聲（mode 6、ai＝1、dly＝秒）：本機的 AI 程式（AI人聲\vox_ai.py，BS-RoFormer、顯示卡）分得準很多，但要看到
 // 前後幾秒才分得好 → 外掛把原音寫進共用記憶體、AI 程式每秒算一次寫回人聲；這一路（和調音台用 Delay 補的 L R）整條
 // 多晚 dly 秒。AI 程式沒開、來不及、或還沒寫到 → 用上面的 DSP 人聲（也晚 dly 秒，時間一樣對齊），切換時 20 ms 淡入淡出
-// 共用記憶體（Global\HPTunerVoxAI，int64 欄位）：0 魔術字、1 版本代號 gen、2 現在寫的外掛 owner、3 取樣率（double）、
+// 共用記憶體（Global\HPTunerVoxAI2，int64 欄位）：0 魔術字、1 版本代號 gen、2 現在寫的外掛 owner、3 取樣率（double）、
 // 4 環的長度 cap、5 輸出比輸入晚幾個樣本 delay、6 已寫進的原音 inW、7 AI 寫好的人聲從哪裡開始 outStart、8 寫到哪裡 outW、
-// 9 AI 程式的心跳（GetTickCount64）；256 位元組之後：原音環 float[cap][2]、人聲環 float[cap][2]（位置＝從頭算第幾個樣本）
-const wchar_t* const kAiName = L"Global\\HPTunerVoxAI";
-const wchar_t* const kAiNameLocal = L"Local\\HPTunerVoxAI";  // 測試用（一般程式建不了 Global）
+// 9 AI 程式的心跳（GetTickCount64）、10 樂器外掛最近一次要樂器的時間（GetTickCount64）、11 樂器寫到哪裡、12 從哪裡開始、
+// 13 AI 程式能分樂器（1）；256 位元組之後 6 個環 float[cap][2]（位置＝從頭算第幾個樣本）：原音、人聲、鼓、貝斯、吉他、鋼琴
+// 樂器（第 2 版）：stem＝1～4 的外掛不處理輸入，直接輸出那一軌（跟人聲那個外掛一樣晚；位置照它公布的 inW 算 →
+// 設定檔裡要放在它後面）；還沒有就輸出 0（調音台用原音扣掉各軌算「其他」→ 那一軌留在其他裡，聲音不會少）
+const wchar_t* const kAiName = L"Global\\HPTunerVoxAI2";
+const wchar_t* const kAiNameLocal = L"Local\\HPTunerVoxAI2";  // 測試用（一般程式建不了 Global）
 const int64_t kAiCapMax = (int64_t)1 << 22;                  // 384 kHz 也有約 10 秒
 const size_t kAiHdr = 256;
+const int kAiRings = 6;
+// 還沒準備好不出聲（gate＝要等的位元，放在設定檔最後面）：人聲外掛 bit0、樂器外掛 bit k，真的拿到 AI 的資料才設；
+// 人聲外掛重設（新的設定）時歸零。全部到齊才淡入（之後一直開著）；gmax 秒還沒到齊照樣打開（調音台給「延遲＋0.3 秒」：
+// 前面本來就是延遲的空白，AI 晚了最多吃掉歌的前 0.3 秒，不會整段聽不到；第 1 版 15 秒 → 歌曲的前幾秒聽不到）
+static std::atomic<int> g_aiLive{0};
+const double kGateFadeSec = 0.05;
 const double kAiRingSec = 8.0, kAiFadeSec = 0.02;
 
 // ---------------------------------------------------------------- 動態處理（mode=3）
@@ -361,6 +371,70 @@ struct Dyn {
 // ---------------------------------------------------------------- 直接擺位的頭部量測表（mode=4，調音台做的）
 // 檔案：'BFH1'、取樣率、N、K、方向數（int32）、第一個角度、角度間隔（float，度，左＝正）、保留（int32）；
 // 接著 M[方向][耳][K]（complex<float>，最小相位、已含音色補償）、tau[方向][耳]（float，秒，相對正前方到達頭中心）
+// 多速率（2026-11-14）：外掛只處理 24 kHz 以下，可是 352.8 kHz 時每一幀要對 8192 點做兩次轉換（佔掉大部分運算）。
+// 改成先降到 44.1／48 kHz（每次降一半，線性相位的半帶濾波器，阻帶約 −90 dB）、用 1024 點做一樣的事、再升回去：
+// 頻率格的間距一樣（頭部量測表照用），轉換的運算量剩十分之一。約 21 kHz 以上不輸出（重建濾波本來就會濾掉）。
+// 延遲＝(1024−1)×倍數＋兩趟濾波器（352.8 kHz：8758 個樣本，原本 8191）；調音台的 sep_latency 要跟這裡一樣算
+struct Half {
+    int m = 0, len = 0, c = 0;       // 係數 4m+3 個、偶數位置的有 len＝2m+2 個、延遲 c＝2m+1（這一級輸入的取樣率）
+    std::vector<double> g;
+    std::vector<double> de[2], od[2], ie[2];  // 降：偶數樣本的歷史（寫兩份、讀一段連續的）、奇數樣本的延遲線；升：歷史
+    int dp = 0, oq = 0, ip = 0;
+
+    void design(int m_) {
+        m = m_, len = 2 * m + 2, c = 2 * m + 1;
+        g.assign(len, 0.0);
+        const double beta = 9.0;
+        auto i0 = [](double x) {
+            double s = 1, t = 1;
+            for (int k = 1; k < 40; k++) {
+                t *= (x / (2 * k)) * (x / (2 * k));
+                s += t;
+            }
+            return s;
+        };
+        double sum = 0.5;
+        for (int k = 0; k < len; k++) {
+            double d = 2.0 * k - c;                       // 離中心幾個樣本（奇數）
+            double w = i0(beta * std::sqrt(std::max(0.0, 1 - (d / (c + 1)) * (d / (c + 1))))) / i0(beta);
+            g[k] = 0.5 * std::sin(kPi * d / 2) / (kPi * d / 2) * w;
+            sum += g[k];
+        }
+        for (double& v : g) v *= 0.5 / (sum - 0.5);         // 直流增益剛好 1
+        for (int ch = 0; ch < 2; ch++) {
+            de[ch].assign(2 * len, 0.0);
+            ie[ch].assign(2 * len, 0.0);
+            od[ch].assign(m + 1, 0.0);
+        }
+        dp = oq = ip = 0;
+    }
+    void decEven(const double* x, double* y) {              // 第 2n 個樣本進來 → 輸出降下來的第 n 個
+        for (int ch = 0; ch < 2; ch++) {
+            de[ch][dp] = de[ch][dp + len] = x[ch];
+            const double* b = de[ch].data() + dp + 1;
+            double a = 0;
+            for (int k = 0; k < len; k++) a += g[k] * b[k];
+            y[ch] = a + 0.5 * od[ch][oq];
+        }
+        if (++dp >= len) dp = 0;
+    }
+    void decOdd(const double* x) {
+        od[0][oq] = x[0], od[1][oq] = x[1];
+        if (++oq > m) oq = 0;
+    }
+    void interp(const double* u, double* even, double* odd) {  // 一個進、兩個出
+        for (int ch = 0; ch < 2; ch++) {
+            ie[ch][ip] = ie[ch][ip + len] = u[ch];
+            const double* b = ie[ch].data() + ip + 1;
+            double a = 0;
+            for (int k = 0; k < len; k++) a += g[k] * b[k];
+            even[ch] = 2 * a;
+            odd[ch] = b[len - 1 - m];
+        }
+        if (++ip >= len) ip = 0;
+    }
+};
+
 struct Table {
     int K = 0, nAz = 0;
     double az0 = 0, step = 1;
@@ -379,7 +453,7 @@ struct Sep {
     std::atomic<int> mode{0};       // 0＝一般、1＝只要前方、2＝只要環境音（環繞）、3＝動態處理、4＝直接擺位、5＝正中間的聲音
     std::atomic<float> amb{0.0f};   // 環繞：環境音送到側後方的比例
     std::atomic<float> focus{0.0f};  // 人聲集中：正中間的聲音改走兩耳一樣的反射（mode 1 扣掉、mode 5 送出）
-    std::atomic<float> width{1.0f};  // 排布：舞台寬度（mode 4，直接擺位的角度 ×width，最多到表的 ±45°）
+    std::atomic<float> width{1.0f};  // 排布：舞台寬度（mode 4，直接擺位的角度 ×width，最多到表的範圍：調音台的表 ±90°）
     std::atomic<float> nearg{1.0f};  // 排布：正中間的聲音的房間反射大小（mode 5 ×nearg；小於 1＝人聲比樂團近）
     std::atomic<float> ear{0.0f};    // 貼耳：正中間的聲音直接給兩耳的量（mode 1、4 扣掉，mode 6 送出）
     std::atomic<float> esm{(float)kEarSmoothSec};  // 貼耳抓人聲用的平滑時間（秒）
@@ -392,19 +466,36 @@ struct Sep {
     std::atomic<float> ai{0.0f};    // 人聲大小用 AI（mode 6）
     std::atomic<float> dly{0.0f};   // 整條多晚幾秒（等 AI；0＝不等）
     std::atomic<bool> ailoc{false};  // 測試用：共用記憶體用 Local（一般程式裡）
+    std::atomic<int> stem{0};        // 樂器：1 鼓、2 貝斯、3 吉他、4 鋼琴（只讀 AI 分好的那一軌）
+    std::atomic<int> gateNeed{0};    // 還沒準備好不出聲：要等的位元（g_aiLive）
+    std::atomic<float> gateMax{15.0f};  // 最多等幾秒
+    int64_t aiRetry = 0, gateN = 0;
+    double gateG = 0;
     HANDLE aiMap = nullptr;
     volatile int64_t* aiH = nullptr;  // 共用記憶體的欄位
     float *aiIn = nullptr, *aiOut = nullptr;
     int64_t aiId = 0, aiPos = 0, aiCap = 0, aiDelay = 0;
     std::vector<float> dlL, dlR;      // DSP 人聲延遲 dly 秒
     int dlLen = 0, dlPos = 0;
+    // 原音讀取（stem=5）：取代設定檔裡 L R 的「Delay 2.5 秒」。從共用記憶體拿人聲外掛存好的原音（換設定不用重新等），
+    // 拿不到時用自己的延遲線（內容一樣，切換無縫）；rwLat＝連外掛本身的轉換延遲一起補（後面沒有別的外掛時）
+    std::vector<float> rwL, rwR;
+    int rwLen = 0, rwPos = 0, rwLat = 0;
+    bool aiAdopt = false;  // 換設定（同取樣率、AI 還在跑）：第一次處理時接著舊的進度寫，不從頭等 2.5 秒
     double aiMix = 0;
     char chunk[512];
     char path[400] = {0};           // 直接擺位的頭部量測表
     std::atomic<Table*> tab{nullptr};
     std::vector<Table*> oldTabs;    // 換表時舊的不馬上刪（處理中可能還在用），關閉時一起刪
     Dyn dyn;
-    double fs = 0;
+    double fs = 0, fi = 0;          // 裝置的取樣率、裡面處理用的（fs ÷ D）
+    int Nd = 0, D = 1, S = 0, lat = 0;  // 裝置取樣率下的窗長（表的檔頭用）、降幾倍、幾級、總延遲（裝置的樣本數）
+    Half hb[4];
+    int par[4] = {0, 0, 0, 0};
+    double pend[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    std::vector<float> pd[2];       // 只當延遲用時的延遲線
+    int pdPos = 0;
+    std::vector<cd> twf, twi;       // 每一級連續排好的旋轉因子（正、逆）
     int N = 0, H = 0, fresh = 0;
     std::vector<double> win, in[2], ola[2], q[2];
     std::vector<cd> Z, tw;
@@ -438,63 +529,98 @@ struct Sep {
     }
 
     // AI 人聲：延遲線、共用記憶體（setup、換參數時呼叫，不在即時的執行緒裡）
+    // 共用記憶體：人聲那個外掛建（reader＝false），樂器外掛打開已經有的那份
+    bool aiOpen(bool reader) {
+        // 只有 Windows 的音效程序（audiodg）裡的外掛才建共用記憶體：Equalizer APO 的檢查工具、編輯器也會載入外掛，
+        // 以前它們建了一份（一般程式只能建 Local）→ AI 程式接到那份、一直等不到真的聲音（調音台顯示「啟動中」）
+        static int inDg = -1;
+        if (inDg < 0) {
+            wchar_t exe[MAX_PATH] = {0};
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            size_t len = std::wcslen(exe);
+            inDg = len >= 11 && _wcsicmp(exe + len - 11, L"audiodg.exe") == 0;
+        }
+        bool loc = ailoc.load();  // 測試用：在一般程式裡用 Local
+        if (!inDg && !loc) return false;
+        size_t size = kAiHdr + (size_t)kAiCapMax * 2 * kAiRings * sizeof(float);
+        HANDLE h = nullptr;
+        if (reader) {
+            h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, loc ? kAiNameLocal : kAiName);
+        } else {
+            SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, FALSE};
+            PSECURITY_DESCRIPTOR sd = nullptr;  // 誰都能讀寫（外掛在系統的音效程序裡、AI 程式是一般程式）
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd,
+                                                                     nullptr))
+                sa.lpSecurityDescriptor = sd;
+            DWORD hi = (DWORD)((uint64_t)size >> 32), lo = (DWORD)size;
+            h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, hi, lo, loc ? kAiNameLocal : kAiName);
+            if (sd) LocalFree(sd);
+        }
+        if (!h) return false;
+        void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+        if (!v) {
+            CloseHandle(h);
+            return false;
+        }
+        aiMap = h;
+        aiH = (volatile int64_t*)v;
+        aiIn = (float*)((char*)v + kAiHdr);
+        aiOut = aiIn + kAiCapMax * 2;
+        return true;
+    }
+
     void aiSetup() {
-        int want = (fs > 0 && mode.load() == 6 && dly.load() > 0) ? (int)std::lround(dly.load() * fs) : 0;
+        int st = stem.load();
+        int want = (st == 0 && fs > 0 && mode.load() == 6 && dly.load() > 0) ? (int)std::lround(dly.load() * fs) : 0;
         if (want != dlLen) {
             dlL.assign(std::max(want, 1), 0.0f);
             dlR.assign(std::max(want, 1), 0.0f);
             dlLen = want, dlPos = 0;
         }
-        fx.initialDelay = mode.load() == 3 ? dyn.D : N - 1 + dlLen;
-        if (!(dlLen > 0 && ai.load() > 0)) {
+        if (st == 5 && fs > 0) {
+            int w = (int)std::lround(dly.load() * fs) + (rwLat ? lat : 0);
+            if (w < 1) w = 1;
+            if (w != rwLen) {
+                rwL.assign(w, 0.0f);
+                rwR.assign(w, 0.0f);
+                rwLen = w, rwPos = 0;
+            }
+        }
+        fx.initialDelay = mode.load() == 3 ? dyn.D : st > 0 ? 0 : lat + dlLen;
+        if (!(st > 0 ? fs > 0 : dlLen > 0 && ai.load() > 0)) {
             aiClose();
             return;
         }
-        if (!aiH) {
-            // 只有 Windows 的音效程序（audiodg）裡的外掛才建共用記憶體：Equalizer APO 的檢查工具、編輯器也會載入外掛，
-            // 以前它們建了一份（一般程式只能建 Local）→ AI 程式接到那份、一直等不到真的聲音（調音台顯示「啟動中」）
-            static int inDg = -1;
-            if (inDg < 0) {
-                wchar_t exe[MAX_PATH] = {0};
-                GetModuleFileNameW(nullptr, exe, MAX_PATH);
-                size_t len = std::wcslen(exe);
-                inDg = len >= 11 && _wcsicmp(exe + len - 11, L"audiodg.exe") == 0;
-            }
-            bool loc = ailoc.load();  // 測試用：在一般程式裡用 Local
-            if (!inDg && !loc) return;
-            size_t size = kAiHdr + (size_t)kAiCapMax * 4 * sizeof(float);
-            SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, FALSE};
-            PSECURITY_DESCRIPTOR sd = nullptr;  // 誰都能讀寫（外掛在系統的音效程序裡、AI 程式是使用者的）
-            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd,
-                                                                     nullptr))
-                sa.lpSecurityDescriptor = sd;
-            DWORD hi = (DWORD)((uint64_t)size >> 32), lo = (DWORD)size;
-            HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, hi, lo, loc ? kAiNameLocal : kAiName);
-            if (sd) LocalFree(sd);
-            if (!h) return;
-            void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
-            if (!v) {
-                CloseHandle(h);
-                return;
-            }
-            aiMap = h;
-            aiH = (volatile int64_t*)v;
-            aiIn = (float*)((char*)v + kAiHdr);
-            aiOut = aiIn + kAiCapMax * 2;
+        if (!aiH && !aiOpen(st > 0)) return;
+        if (st > 0) {  // 樂器：只讀（欄位是人聲那個外掛的）
+            aiMix = 0, aiRetry = 0;
+            return;
         }
         int64_t cap = 1;
         while (cap < (int64_t)(kAiRingSec * fs)) cap <<= 1;
         aiCap = std::min(cap, kAiCapMax);
-        aiDelay = N - 1 + dlLen;
+        aiDelay = lat + dlLen;
         LARGE_INTEGER qpc;
         QueryPerformanceCounter(&qpc);
         aiId = (int64_t)((uint64_t)qpc.QuadPart ^ ((uint64_t)(uintptr_t)this << 16)) | 1;
-        aiPos = 0, aiMix = 0;
+        aiMix = 0;
+        // 換設定（2026-11-14：以前換風格會「播一下、停、再播」）：取樣率、延遲都一樣，舊的外掛 5 秒內還在寫
+        // → 不歸零，第一次處理時接著舊的進度（AI 程式看 gen 沒變就繼續，存好的 2.5 秒照用）
+        double f0 = 0;
+        std::memcpy(&f0, (const void*)(aiH + 3), 8);
+        if (std::memcmp((const void*)aiH, "HVA2", 4) == 0 && f0 == fs && aiH[4] == aiCap && aiH[5] == aiDelay && aiH[2] != 0 &&
+            (int64_t)GetTickCount64() - aiH[14] < 5000) {
+            aiAdopt = true;
+            return;
+        }
+        aiAdopt = false;
+        g_aiLive.store(0);  // 新的設定：大家重新報到
+        aiPos = 0;
         aiH[2] = 0;  // 先停（改欄位時 AI 程式不要讀到一半）
-        std::memcpy((void*)aiH, "HVA1", 4);
+        std::memcpy((void*)aiH, "HVA2", 4);
         double f = fs;
         std::memcpy((void*)(aiH + 3), &f, 8);
-        aiH[4] = aiCap, aiH[5] = aiDelay, aiH[6] = 0, aiH[7] = 0, aiH[8] = 0;
+        aiH[4] = aiCap, aiH[5] = aiDelay, aiH[6] = 0, aiH[7] = 0, aiH[8] = 0, aiH[11] = 0, aiH[12] = 0;
         MemoryBarrier();
         aiH[1] = aiH[1] + 1;
         aiH[2] = aiId;
@@ -505,8 +631,28 @@ struct Sep {
         fs = rate;
         int n = 256;
         while (n < kFrameSec * fs * 0.999) n <<= 1;
-        N = n;
+        Nd = n, D = 1, S = 0;
+        while (Nd / D > 1024 && S < 4) D <<= 1, S++;
+        N = Nd / D;
+        fi = fs / D;
         H = N / 4;
+        lat = (N - 1) * D;
+        for (int i = 0; i < S; i++) {      // 第 0 級在最高的取樣率（濾波器最短），最後一級降到 fi（過渡帶最窄、最長）
+            int back = S - 1 - i;
+            hb[i].design(back == 0 ? 31 : back == 1 ? 6 : 4);
+            lat += 2 * hb[i].c * (1 << i);
+            par[i] = 0, pend[i][0] = pend[i][1] = 0;
+        }
+        pd[0].assign(lat, 0.0f);
+        pd[1].assign(lat, 0.0f);
+        pdPos = 0;
+        twf.clear(), twi.clear();
+        for (int len = 2; len <= N; len <<= 1)
+            for (int j = 0; j < len / 2; j++) {
+                cd w = std::polar(1.0, -2 * kPi * j / len);
+                twf.push_back(w);
+                twi.push_back(std::conj(w));
+            }
         win.assign(N, 0);
         for (int i = 0; i < N; i++) win[i] = 0.5 - 0.5 * std::cos(2 * kPi * i / N);
         for (int c = 0; c < 2; c++) {
@@ -547,9 +693,9 @@ struct Sep {
         vbw.assign(K, 0.0);
         vbwLo = vbwHi = -1;
         vpos = 0;
-        kTop = std::min(K - 2, (int)(kTopHz * N / fs));
+        kTop = std::min(K - 2, (int)(kTopHz * N / fi));
         for (int k = 0; k < K; k++) {
-            double f = k * fs / N;
+            double f = k * fi / N;
             double x = (std::log(std::max(f, 1e-9)) - std::log(kLowCut0)) / std::log(kLowCut1 / kLowCut0);
             x = std::min(1.0, std::max(0.0, x));
             gate[k] = std::sin(kPi / 2 * x) * std::sin(kPi / 2 * x);
@@ -558,14 +704,14 @@ struct Sep {
             y = std::min(1.0, std::max(0.0, y));
             itdw[k] = std::cos(kPi / 2 * y) * std::cos(kPi / 2 * y);
             double erb = 24.7 * (4.37 * f / 1000 + 1);                 // Glasberg & Moore 1990
-            hw[k] = (int)(0.5 * kErbFrac * erb / (fs / N));
+            hw[k] = (int)(0.5 * kErbFrac * erb / (fi / N));
             decor[k] = std::polar(1.0, 2.405 * std::sin(2 * kPi * f / 1000.0));  // 2.405＝J0 的第一個零點 → 平均相關＝0
         }
-        alpha = std::exp(-(double)H / (kSmoothSec * fs));
+        alpha = std::exp(-(double)H / (kSmoothSec * fi));
         fresh = 0;
         qn = qr = 0;
         dyn.setup(fs);
-        fx.initialDelay = mode.load() == 3 ? dyn.D : N - 1;  // 同一個呼叫裡收滿 H 個就輸出 → 實際延遲 N−1 個樣本（動態處理：先看的 2 ms）
+        fx.initialDelay = mode.load() == 3 ? dyn.D : lat;  // 同一個呼叫裡收滿 H 個就輸出 → 實際延遲 N−1 個樣本（動態處理：先看的 2 ms）
         loadTable();
         dlLen = -1;  // 取樣率變了：延遲線、共用記憶體重來
         aiSetup();
@@ -581,7 +727,7 @@ struct Sep {
         Table* t = nullptr;
         if (std::fread(mg, 1, 4, fh) == 4 && !std::memcmp(mg, "BFH1", 4) && std::fread(hd, 4, 4, fh) == 4 &&
             std::fread(&a0, 4, 1, fh) == 1 && std::fread(&st, 4, 1, fh) == 1 && std::fread(&rsv, 4, 1, fh) == 1 &&
-            hd[0] == (int32_t)std::lround(fs) && hd[1] == N && hd[2] > 1 && hd[2] <= N / 2 + 1 && hd[3] >= 3 &&
+            hd[0] == (int32_t)std::lround(fs) && hd[1] == Nd && hd[2] > 1 && hd[2] <= Nd / 2 + 1 && hd[3] >= 3 &&
             hd[3] <= 721 && st > 0) {
             t = new Table();
             t->K = hd[2], t->nAz = hd[3], t->az0 = a0, t->step = st;
@@ -596,7 +742,7 @@ struct Sep {
             } else {
                 t->spk.resize(4 * (size_t)t->K);
                 for (int k = 0; k < t->K; k++) {
-                    double w = 2 * kPi * k * fs / N;
+                    double w = 2 * kPi * k * fi / N;
                     t->spk[k] = t->h(iL, 0, k, w);              // 左喇叭 → 左耳
                     t->spk[t->K + k] = t->h(iR, 0, k, w);       // 右喇叭 → 左耳
                     t->spk[2 * t->K + k] = t->h(iL, 1, k, w);   // 左喇叭 → 右耳
@@ -614,16 +760,20 @@ struct Sep {
     void fft(bool inverse) {
         for (int i = 0; i < N; i++)
             if (i < rev[i]) std::swap(Z[i], Z[rev[i]]);
+        double* z = (double*)Z.data();
+        const double* t = (const double*)(inverse ? twi.data() : twf.data());
         for (int len = 2; len <= N; len <<= 1) {
-            int step = N / len;
-            for (int i = 0; i < N; i += len)
-                for (int j = 0; j < len / 2; j++) {
-                    cd w = tw[j * step];
-                    if (inverse) w = std::conj(w);
-                    cd u = Z[i + j], v = Z[i + j + len / 2] * w;
-                    Z[i + j] = u + v;
-                    Z[i + j + len / 2] = u - v;
+            int half = len >> 1;
+            for (int i = 0; i < N; i += len) {
+                double *p = z + 2 * i, *q2 = p + len;
+                for (int j = 0; j < half; j++) {
+                    double wr = t[2 * j], wi = t[2 * j + 1], br = q2[2 * j], bi = q2[2 * j + 1];
+                    double vr = br * wr - bi * wi, vi = br * wi + bi * wr, ur = p[2 * j], ui = p[2 * j + 1];
+                    p[2 * j] = ur + vr, p[2 * j + 1] = ui + vi;
+                    q2[2 * j] = ur - vr, q2[2 * j + 1] = ui - vi;
                 }
+            }
+            t += len;
         }
     }
 
@@ -738,14 +888,14 @@ struct Sep {
         if (lo != vbwLo || hi != vbwHi) {  // 頻段權重：lo／2 以下、hi×1.6 以上不拿（中間在對數頻率上 sin² 過渡）
             vbwLo = lo, vbwHi = hi;
             for (int k = 0; k < K; k++) {
-                double f = std::max(k * fs / N, 1e-9);
+                double f = std::max(k * fi / N, 1e-9);
                 double a = clampd(std::log(f / (0.5 * lo)) / std::log(2.0), 0, 1);
                 double b = clampd(std::log(f / hi) / std::log(1.6), 0, 1);
                 vbw[k] = std::sin(kPi / 2 * a) * std::sin(kPi / 2 * a) * std::cos(kPi / 2 * b) * std::cos(kPi / 2 * b);
             }
         }
         int nh = std::max(1, std::min(kVocNhMax, vnh.load()));
-        int wb = std::max(1, std::min(64, (int)std::lround(vwh.load() * N / fs)));
+        int wb = std::max(1, std::min(64, (int)std::lround(vwh.load() * N / fi)));
         double d = clampd(vph.load(), 0, 1) * std::min(1.0, vc);
         vpos = (vpos + 1) % kVocNhMax;
         for (int k = 0; k < K; k++) {
@@ -801,14 +951,14 @@ struct Sep {
             plr[k] = alpha * plr[k] + (1 - alpha) * l * std::conj(r);
         }
         if (hp > 0) {
-            double af = std::exp(-(double)H / (esm.load() * fs));
+            double af = std::exp(-(double)H / (esm.load() * fi));
             for (int k = 1; k <= kEnd; k++) {
                 cd l = L[k], r = R[k];
                 fll[k] = af * fll[k] + (1 - af) * std::norm(l);
                 frr[k] = af * frr[k] + (1 - af) * std::norm(r);
                 flr[k] = af * flr[k] + (1 - af) * l * std::conj(r);
             }
-            double am2 = std::exp(-(double)H / (kMsSec * fs));
+            double am2 = std::exp(-(double)H / (kMsSec * fi));
             for (int k = 1; k <= kEnd; k++) {
                 fmm[k] = am2 * fmm[k] + (1 - am2) * 0.25 * std::norm(L[k] + R[k]);
                 fss[k] = am2 * fss[k] + (1 - am2) * 0.25 * std::norm(L[k] - R[k]);
@@ -980,7 +1130,142 @@ struct Sep {
         qn += H;
     }
 
+    // 樂器（stem＝1～4）：不管輸入，輸出 AI 程式分好的那一軌，跟人聲那個外掛一樣晚。位置照人聲外掛公布的 inW
+    // （它在設定檔裡比較前面 → 這一塊已經處理完）；沒有資料（AI 沒開、沒有 6 軌模型、來不及）→ 0，開始時 20 ms 淡入
+    void rawProcess(float** inputs, float** outputs, int32_t n) {
+        if (!rwLen) {
+            for (int c = 0; c < 2; c++)
+                if (outputs[c] != inputs[c]) std::memcpy(outputs[c], inputs[c], sizeof(float) * n);
+            return;
+        }
+        if (!aiH && fs > 0 && (aiRetry += n) >= (int64_t)fs) {
+            aiRetry = 0;
+            aiOpen(true);
+        }
+        const float* ring = nullptr;
+        int64_t base = 0, w = 0, cap = 0, sh = rwLat ? 0 : lat;  // 共用記憶體的延遲含轉換延遲；沒含的話少補 lat
+        if (aiH && fs > 0) {
+            cap = aiH[4];
+            if (aiH[2] && cap > 0 && cap <= kAiCapMax && !(cap & (cap - 1)) && aiH[5] == rwLen + sh) {
+                w = aiH[6];
+                MemoryBarrier();
+                base = w - n - rwLen;
+                ring = aiIn;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            float x0 = inputs[0][i], x1 = inputs[1][i];
+            float d0 = rwL[rwPos], d1 = rwR[rwPos];
+            rwL[rwPos] = x0, rwR[rwPos] = x1;
+            if (++rwPos >= rwLen) rwPos = 0;
+            int64_t p = base + i;
+            if (ring && p >= 0 && p > w - cap + n) {
+                int64_t r = p & (cap - 1);
+                d0 = ring[2 * r], d1 = ring[2 * r + 1];
+            }
+            outputs[0][i] = d0;
+            outputs[1][i] = d1;
+        }
+    }
+
+    void stemProcess(float** outputs, int32_t n) {
+        if (!aiH && fs > 0 && (aiRetry += n) >= (int64_t)fs) {  // 比人聲外掛早建好、AI 剛打開：每秒重試一次
+            aiRetry = 0;
+            aiOpen(true);
+        }
+        const float* ring = nullptr;
+        int64_t base = 0, s0 = 0, s1 = 0, cap = 0;
+        if (aiH && fs > 0) {
+            uint64_t now = GetTickCount64();
+            aiH[10] = (int64_t)now;  // 有人要樂器（AI 程式看到才會算）
+            cap = aiH[4];
+            if (aiH[2] && cap > 0 && cap <= kAiCapMax && !(cap & (cap - 1)) && (int64_t)now - aiH[9] < 1500) {
+                s1 = aiH[11];
+                MemoryBarrier();
+                s0 = aiH[12];
+                base = aiH[6] - n - aiH[5];
+                ring = aiIn + (size_t)kAiCapMax * 2 * (1 + std::min(4, std::max(1, stem.load())));
+            }
+        }
+        double fstep = fs > 0 ? 1.0 / (kAiFadeSec * fs) : 1.0;
+        for (int i = 0; i < n; i++) {
+            int64_t p = base + i;
+            float o0 = 0, o1 = 0;
+            if (ring && p >= s0 && p < s1 && p > s1 - cap) {
+                aiMix = std::min({1.0, aiMix + fstep, (double)(s1 - p) * fstep});  // 快沒資料：先淡出（樂器回到「其他」）
+                int64_t r = p & (cap - 1);
+                o0 = (float)(aiMix * ring[2 * r]);
+                o1 = (float)(aiMix * ring[2 * r + 1]);
+            } else {
+                aiMix = 0;
+            }
+            outputs[0][i] = o0;
+            outputs[1][i] = o1;
+        }
+        if (aiMix >= 1.0) g_aiLive.fetch_or(1 << std::min(4, std::max(1, stem.load())));
+    }
+
+    // 還沒準備好不出聲：要等的都拿到 AI 的資料了（或等超過 15 秒）才淡入，之後一直開著
+    void gateProcess(float** inputs, float** outputs, int32_t n) {
+        int need = gateNeed.load();
+        if (gateN == 0 && need && (g_aiLive.load() & need) == need) gateG = 1;  // 換設定接著播：大家早就到齊，不用再淡入
+        bool open =gateG > 0 || (g_aiLive.load() & need) == need || (fs > 0 && gateN > (int64_t)(gateMax.load() * fs));
+        gateN += n;
+        double step = fs > 0 ? 1.0 / (kGateFadeSec * fs) : 1.0;
+        for (int i = 0; i < n; i++) {
+            if (open) gateG = std::min(1.0, gateG + step);
+            outputs[0][i] = (float)(inputs[0][i] * gateG);
+            outputs[1][i] = (float)(inputs[1][i] * gateG);
+        }
+    }
+
+    // 裡面的取樣率：一個樣本進、一個樣本出（收滿一跳就做一幀）
+    void core(const double* x, double* o) {
+        in[0][N - H + fresh] = x[0], in[1][N - H + fresh] = x[1];
+        if (++fresh == H) {
+            frame();
+            for (int c = 0; c < 2; c++) std::memmove(in[c].data(), in[c].data() + H, sizeof(double) * (N - H));
+            fresh = 0;
+        }
+        o[0] = o[1] = 0;
+        if (qn > 0) {
+            o[0] = q[0][qr], o[1] = q[1][qr];
+            if (++qr >= 2 * N) qr = 0;
+            qn--;
+        }
+    }
+    // 第 s 級：一個樣本進、一個樣本出（都在這一級的取樣率）。偶數樣本：降一半 → 裡面那一級 → 升回來得到兩個（一個現在出、
+    // 一個留給下一個樣本）
+    void chain(int s, const double* x, double* o) {
+        if (s >= S) {
+            core(x, o);
+            return;
+        }
+        if (!par[s]) {
+            double y[2], z[2];
+            hb[s].decEven(x, y);
+            chain(s + 1, y, z);
+            hb[s].interp(z, o, pend[s]);
+        } else {
+            hb[s].decOdd(x);
+            o[0] = pend[s][0], o[1] = pend[s][1];
+        }
+        par[s] ^= 1;
+    }
+
     void process(float** inputs, float** outputs, int32_t n) {
+        if (gateNeed.load() > 0) {
+            gateProcess(inputs, outputs, n);
+            return;
+        }
+        if (stem.load() == 5) {
+            rawProcess(inputs, outputs, n);
+            return;
+        }
+        if (stem.load() > 0) {
+            stemProcess(outputs, n);
+            return;
+        }
         if (mode.load() == 3) {  // 動態處理：時間域，沒有延遲
             dyn.process(inputs, outputs, n);
             return;
@@ -990,8 +1275,33 @@ struct Sep {
                 if (outputs[c] != inputs[c]) std::memcpy(outputs[c], inputs[c], sizeof(float) * n);
             return;
         }
+        // 只當延遲用（強度 0、一般模式：調音台拿來跟別條路對齊）：輸出本來就只是輸入晚 lat 個樣本，不用真的做轉換
+        // （以前照做：352.8 kHz 白花 5.6% 核心）
+        if (mode.load() == 0 && strength.load() <= 0 && dlLen <= 0 && lat > 0) {
+            for (int i = 0; i < n; i++) {
+                for (int c = 0; c < 2; c++) {
+                    float x = inputs[c][i];
+                    outputs[c][i] = pd[c][pdPos];
+                    pd[c][pdPos] = x;
+                }
+                if (++pdPos >= lat) pdPos = 0;
+            }
+            return;
+        }
+        struct Ftz {  // 極小的數（靜音之後的殘值）當 0 算：不然 CPU 處理它們會慢很多倍
+            unsigned c;
+            Ftz() : c(_mm_getcsr()) { _mm_setcsr(c | 0x8040); }
+            ~Ftz() { _mm_setcsr(c); }
+        } ftz;
         bool aiOn = dlLen > 0, own = false, live = false;
         int64_t s0 = 0, s1 = 0, mask = aiCap - 1;
+        if (aiOn && aiH && aiAdopt) {  // 接手：舊的外掛寫到哪，就從哪接著寫
+            aiAdopt = false;
+            aiPos = aiH[6];
+            MemoryBarrier();
+            aiH[2] = aiId;
+            aiMix = 1;
+        }
         if (aiOn && aiH) {
             own = aiH[2] == aiId;  // 有更新的外掛接手了 → 這個只用 DSP
             s1 = aiH[8];
@@ -1002,19 +1312,9 @@ struct Sep {
         double fstep = 1.0 / (kAiFadeSec * fs);
         for (int i = 0; i < n; i++) {
             float x0 = inputs[0][i], x1 = inputs[1][i];  // 輸出可能跟輸入同一塊記憶體：先拿
-            for (int c = 0; c < 2; c++) in[c][N - H + fresh] = inputs[c][i];
-            if (++fresh == H) {
-                frame();
-                for (int c = 0; c < 2; c++) std::memmove(in[c].data(), in[c].data() + H, sizeof(double) * (N - H));
-                fresh = 0;
-            }
-            float o[2] = {0, 0};
-            if (qn > 0) {
-                o[0] = (float)q[0][qr];
-                o[1] = (float)q[1][qr];
-                qr = (qr + 1) % (2 * N);
-                qn--;
-            }
+            double xi[2] = {x0, x1}, od[2];
+            chain(0, xi, od);
+            float o[2] = {(float)od[0], (float)od[1]};
             if (aiOn) {  // DSP 人聲晚 dly 秒；AI 寫好了就換成 AI 的
                 float d0 = dlL[dlPos], d1 = dlR[dlPos];
                 dlL[dlPos] = o[0], dlR[dlPos] = o[1];
@@ -1024,7 +1324,8 @@ struct Sep {
                     int64_t w = aiPos & mask, p = aiPos - aiDelay;
                     aiIn[2 * w] = x0, aiIn[2 * w + 1] = x1;
                     if (live && p >= s0 && p < s1 && p > s1 - aiCap) {
-                        aiMix = std::min(1.0, aiMix + fstep);
+                        // AI 晚了、快沒資料：最後 20 ms 先淡回 DSP（以前到底了才一下切掉 → 喀一聲）
+                        aiMix = std::min({1.0, aiMix + fstep, (double)(s1 - p) * fstep});
                         int64_t r = p & mask;
                         o[0] = (float)(aiMix * aiOut[2 * r] + (1 - aiMix) * d0);
                         o[1] = (float)(aiMix * aiOut[2 * r + 1] + (1 - aiMix) * d1);
@@ -1040,6 +1341,8 @@ struct Sep {
         if (own) {
             MemoryBarrier();
             aiH[6] = aiPos;
+            aiH[14] = (int64_t)GetTickCount64();  // 寫的人還活著（新設定的外掛看這個決定能不能接手）
+            if (aiMix >= 1.0) g_aiLive.fetch_or(1);
         }
     }
 };
@@ -1111,7 +1414,7 @@ static intptr_t dispatcher(AEffect* e, int32_t op, int32_t index, intptr_t value
             }
         if ((p = std::strstr(b, "amb="))) s->amb.store((float)std::min(1.0, std::max(0.0, std::atof(p + 4))));
         if ((p = std::strstr(b, "focus="))) s->focus.store((float)std::min(1.0, std::max(0.0, std::atof(p + 6))));
-        if ((p = std::strstr(b, "width="))) s->width.store((float)std::min(1.5, std::max(0.5, std::atof(p + 6))));
+        if ((p = std::strstr(b, "width="))) s->width.store((float)std::min(3.0, std::max(0.2, std::atof(p + 6))));
         if ((p = std::strstr(b, "near="))) s->nearg.store((float)std::min(1.0, std::max(0.0, std::atof(p + 5))));
         if ((p = std::strstr(b, "harsh="))) s->dyn.harsh = std::min(3, std::max(0, std::atoi(p + 6)));
         if ((p = std::strstr(b, "game="))) s->dyn.game = std::atoi(p + 5) ? 1 : 0;
@@ -1125,7 +1428,11 @@ static intptr_t dispatcher(AEffect* e, int32_t op, int32_t index, intptr_t value
         if ((p = findKey(b, "ai="))) s->ai.store((float)std::min(1.0, std::max(0.0, std::atof(p))));
         if ((p = findKey(b, "dly="))) s->dly.store((float)std::min(5.0, std::max(0.0, std::atof(p))));
         if ((p = findKey(b, "ailoc="))) s->ailoc.store(std::atoi(p) != 0);
-        s->fx.initialDelay = s->mode.load() == 3 ? s->dyn.D : s->N - 1;
+        if ((p = findKey(b, "stem="))) s->stem.store(std::min(5, std::max(0, std::atoi(p))));
+        if ((p = findKey(b, "rlat="))) s->rwLat = std::atoi(p) != 0;
+        if ((p = findKey(b, "gate="))) s->gateNeed.store(std::min(31, std::max(0, std::atoi(p))));
+        if ((p = findKey(b, "gmax="))) s->gateMax.store((float)std::min(30.0, std::max(0.0, std::atof(p))));
+        s->fx.initialDelay = s->mode.load() == 3 ? s->dyn.D : s->lat;
         if (s->fs > 0) s->aiSetup();
         return 1;
     }

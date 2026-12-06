@@ -718,17 +718,170 @@ SUR_LEVELS = [("關", 0.0), ("輕", 0.35), ("中", 0.6), ("強", 1.0)]
 # 去人聲＝伴唱（人聲少約 6–9 dB）、只聽人聲＝聽寫歌詞、練唱；人聲比樂器小聲、跟樂器混在一起的地方會留一點
 VOX_LEVELS = [("正常", 1.0), ("大一點", 1.41), ("小一點", 0.5), ("去人聲", 0.0), ("只聽人聲", -1.0)]
 VOX_MARGIN = 3.0  # 人聲大一點最多多 3 dB → 防破音多留
+# AI 人聲（「人聲」那一列的小字「AI」）：本機的 BS-RoFormer（AI人聲\vox_ai.py，用 NVIDIA 顯示卡）分人聲比上面的 DSP 準很多
+# （照實際速度實測：人聲誤差 −3 → −18 dB、去人聲剩下的人聲 −7 → −19 dB）。分離度外掛透過共用記憶體把聲音交給 AI 程式，
+# AI 程式每 1 秒算一次（人聲模型看最近 8 秒、往後多看 1 秒）→ 這一路整條晚 VOX_AI_DELAY 秒（L R 也一樣晚，時間對齊）；
+# AI 程式沒開、來不及時外掛自己用 DSP 分。影片、遊戲、語音在出聲時自動暫停（watch_ai），只剩音樂時再打開。
+# 要另外裝（使用者按了才裝）：PyTorch（顯示卡版，下載約 3 GB）和三個模型（約 1.5 GB），見 AI_FILES
+VOX_AI_DELAY = 3.0
+AI_DIR = os.path.join(APP_DIR, "AI人聲")
+AI_SCRIPT = os.path.join(AI_DIR, "vox_ai.py")
+AI_INSTALL_LOG = os.path.join(AI_DIR, "安裝紀錄.txt")
+# (存在 AI人聲\ 的哪裡, 從哪裡下載, 大約幾 MB)：模型都從原作者公開的地方下載（各自的授權見 README）
+AI_FILES = [
+    ("model_bs_roformer_ep_317_sdr_12.9755.ckpt",   # viperx BS-RoFormer（只有人聲），UVR 的公開模型庫
+     "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt", 640),
+    ("bs_roformer_resurrection/BS-Roformer-Resurrection.ckpt",   # unwa BS-RoFormer Resurrection（只有人聲，殘渣少）
+     "https://huggingface.co/pcunwa/BS-Roformer-Resurrection/resolve/main/BS-Roformer-Resurrection.ckpt", 205),
+    ("bs_roformer_resurrection/BS-Roformer-Resurrection-Config.yaml",
+     "https://huggingface.co/pcunwa/BS-Roformer-Resurrection/resolve/main/BS-Roformer-Resurrection-Config.yaml", 0),
+    ("bs_roformer_sw/BS-Rofo-SW-Fixed.ckpt",   # BS-RoFormer SW（6 軌：人聲、鼓、貝斯、吉他、鋼琴、其他）→ 聽喇叭的「舞台」
+     "https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.ckpt", 700),
+    ("bs_roformer_sw/BS-Rofo-SW-Fixed.yaml",
+     "https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed/resolve/main/BS-Rofo-SW-Fixed.yaml", 0)]
+AI_PKGS = ("torch", "torchaudio", "einops", "rotary_embedding_torch", "yaml", "packaging")
+AI_PIP = ("einops", "rotary-embedding-torch", "pyyaml", "packaging")
+AI_OK = STEM_OK = False   # ai_refresh() 設：AI 能不能用、6 軌模型（舞台）在不在
 
 
-def vox_lines(cfg_dir, name, vg, sep):
-    """人聲大小：VL VR＝分出來的人聲（mode 6），L R 過分離度（sep）或強度 0 的外掛（延遲一樣），再加減"""
+def ai_have(rel):
+    return os.path.exists(os.path.join(AI_DIR, *rel.split("/")))
+
+
+def ai_pkgs_ready():
+    import importlib
+    import importlib.util
+    importlib.invalidate_caches()  # 剛裝好的也看得到
+    try:
+        return all(importlib.util.find_spec(m) is not None for m in AI_PKGS)
+    except (ImportError, ValueError):
+        return False
+
+
+def ai_refresh():
+    """重新檢查 AI 裝好了沒（開調音台、裝好、移除之後）"""
+    global AI_OK, STEM_OK
+    AI_OK = os.path.exists(AI_SCRIPT) and ai_have(AI_FILES[0][0]) and ai_pkgs_ready()
+    STEM_OK = AI_OK and ai_have(AI_FILES[3][0]) and ai_have(AI_FILES[4][0])
+    return AI_OK
+
+
+def raw_delay(sep):
+    """L R 晚 VOX_AI_DELAY 秒：外掛 stem=5 從共用記憶體拿人聲外掛存好的原音（不用內建 Delay：換設定時
+    內建的會清空、要重新等 3 秒 →「播一下、停、再播」）。後面沒有別的外掛（sep 空）時 rlat=1 連轉換延遲一起補"""
+    return f"stem=5;ai=1;dly={VOX_AI_DELAY:.2f}" + ("" if sep else ";rlat=1")
+
+
+# 舞台（聽喇叭＋AI＋樂器「舞台」）：AI 把鼓、貝斯、吉他、鋼琴分開，每一軌先縮窄（左右差 × 寬度倍數），直達聲 ×gd 加進
+# 直接擺位、×gr 加進喇叭訊號（房間反射）→ 遠近用直達聲跟房間反射的比例調、總能量不變。鼓、貝斯在正中間、往前站
+# （直達聲多 → 有力；空間感照樣有：還在虛擬喇叭上），吉他、鋼琴照錄音的位置。其他（合成器、弦樂、襯底）照排布。
+# (代號, 外掛 stem=, 聲道, 寬度倍數, 直達／反射比往下幾 dB；負的＝往前)
+AI_STAGE = [("drums", 1, ("KL", "KR"), 0.60, -3.0),
+            ("bass", 2, ("BAL", "BAR"), 0.25, -3.0),
+            ("guitar", 3, ("GTL", "GTR"), 1.00, 0.0),
+            ("piano", 4, ("PNL", "PNR"), 0.90, 1.0)]
+STAGE_MARGIN = 1.5
+# 人聲高度、亮暗：只動 AI 分出來的人聲。高度：正前方仰角 deg 的頭部量測 ÷ 平視（兩耳平均、1/3 八度平滑）→ 最小相位濾波器
+# （tools/人聲高度資料.py 先算好每個頭型的，殘響/頭部/人聲高度.npz）：只加「聽起來在多高」的音色線索，大小、時間不變。
+# 亮暗：3.5 kHz 高架 ±1.5 dB／格、250 Hz 低架 ∓1 dB／格（翹翹板）
+VOX_HEIGHTS = [("低一點", -15), ("平視", 0), ("高一點", 15), ("更高", 30)]
+VOX_TONES = [("暗", -2), ("暗一點", -1), ("原本", 0), ("亮一點", 1), ("亮", 2)]
+VOX_SHAPE = [0, 0]   # (高度°, 亮暗格數)；write_config 設
+# 分離強度：AI 分出來的人聲裡混到的一點樂器（殘渣）會跟人聲一起被拉出來。「有把握才拉」（vox_ai.py 的 refine）：
+# 每一格（頻率×時間）看人聲佔原音多少，低於前一個數＝留在原本的混音、高於後一個數＝整個拉出來。越弱越只拉很確定的人聲。
+# 數字要跟 vox_ai.py 的 SEP_CONF 一樣（調音台只寫第幾個到 AI人聲\vox_profile.json 的 "sep"）
+VOX_SEPS = [("強", (0.20, 0.45)), ("中", (0.35, 0.70)), ("弱", (0.50, 0.85))]
+# AI 人聲模型：標準＝viperx＋SW；少殘渣＝unwa Resurrection（＋viperx 補低頻的厚度）：混到的樂器少，很密的搖滾不粗糙。
+# 跟風格：DENSE_STYLES 用少殘渣，其他用標準
+VOX_MODELS = [("跟風格", "auto"), ("標準", "std"), ("少殘渣", "clean")]
+VOX_MODEL_NAMES = {"std": "標準（viperx＋SW）", "clean": "少殘渣（unwa Resurrection）"}
+DENSE_STYLES = {"60 年代搖滾", "70–80 年代硬搖滾", "金屬", "龐克", "後朋克／冷波", "英搖／日搖", "前衛／迷幻", "華語搖滾", "現場搖滾",
+                "搖滾 Grado 味", "搖滾 V 型", "搖滾錄音室", "電影／遊戲配樂", "射擊遊戲"}
+
+
+def ai_status():
+    """AI 程式寫的狀態（最近 10 秒內的才算）→ dict 或 {}"""
+    try:
+        with open(os.path.join(AI_DIR, "vox_status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if time.time() - st.get("t", 0) < 10 else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def vheight_files(cfg_dir, deg):
+    """人聲高度的濾波器（現在的頭型、deg 度）→ {取樣率: 檔名}；資料沒有 → {}"""
+    import numpy as np
+    path = os.path.join(HEADS_DIR, "人聲高度.npz")
+    hid = current_head()
+    try:
+        d = np.load(path)
+        degs = [int(x) for x in d["deg"]]
+        h = d[hid if hid in d.files else "KU100"][degs.index(deg)].astype(float)
+    except (OSError, KeyError, ValueError):
+        return {}
+    tag = f"vh{deg:+d}_{hid}_{int(os.path.getmtime(path)) % 65536:04x}"
+    out = {}
+    for rate in RATES:
+        fn = f"{tag}_{rate}.wav"
+        if not os.path.exists(os.path.join(cfg_dir, fn)):
+            write_wav(os.path.join(cfg_dir, fn), _resample(np.stack([h, h], 1), rate), rate)
+        out[rate] = fn
+    return out
+
+
+def vox_shape_lines(cfg_dir, chans):
+    """人聲那幾個聲道加上亮暗、高度（VOX_SHAPE）。chans 兩個一組（左、右）"""
+    deg, k = VOX_SHAPE
+    out = []
+    if k:
+        out += ["Channel: " + " ".join(chans), f"Filter: ON HSC Fc 3500 Hz Gain {1.5 * k:.1f} dB Q 0.71",
+                f"Filter: ON LSC Fc 250 Hz Gain {-1.0 * k:.1f} dB Q 0.71", "Channel: all"]
+    if deg:
+        try:
+            files = vheight_files(cfg_dir, deg)
+        except Exception:
+            files = {}
+        for rate, fn in sorted(files.items()):
+            out.append(f"If: sampleRate == {rate}")
+            for i in range(0, len(chans), 2):
+                out += [f"Channel: {chans[i]} {chans[i + 1]}", f"Convolution: {fn}"]
+            out += ["Channel: all", "EndIf:"]
+    return out
+
+
+def ai_sep_lines(cfg_dir, name, vg, sep):
+    """耳機（分離度、環繞開著）＋AI：人聲不進分離度、環繞——原音先扣掉 AI 人聲，剩下的樂器才推開、分環境音，
+    人聲最後照人聲大小加回去 → 人聲穩穩留在正中間，人聲的殘響也不會被當成環境音送到後面。
+    L R、人聲各多過一次外掛（強度 0）把延遲對齊"""
+    lib = os.path.join(cfg_dir, name)
+
+    def vst(text):
+        return f'VSTPlugin: Library "{lib}" ChunkData "{base64.b64encode(text.encode()).decode()}"'
+    out = ["Copy: VL=L VR=R", "Channel: VL VR",
+           vst(f"strength=0.000;mode=6;ear=1.000;voc=1;ai=1;dly={VOX_AI_DELAY:.2f}"),
+           "Channel: L R", vst(raw_delay(None)), "Channel: all"]
+    if vg < 0:  # 只聽人聲：樂器全拿掉
+        return out + ["Copy: L=VL R=VR"]
+    out += (["Copy: L=L+-1.0000*VL R=R+-1.0000*VR", "Channel: L R"] + sep
+            + ["Channel: VL VR", vst("strength=0.000"), "Channel: all"])
+    out += vox_shape_lines(cfg_dir, ["VL", "VR"])
+    if vg > 0:
+        out.append(f"Copy: L=L+{vg:.4f}*VL R=R+{vg:.4f}*VR")
+    return out
+
+
+def vox_lines(cfg_dir, name, vg, sep, ai=False):
+    """人聲大小：VL VR＝分出來的人聲（mode 6），L R 過分離度（sep）或強度 0 的外掛（延遲一樣），再加減。
+    ai：mode 6 改用 AI 程式分的人聲，整條晚 VOX_AI_DELAY 秒（L R 由外掛從共用記憶體拿一樣晚的原音）"""
     lib = os.path.join(cfg_dir, name)
 
     def vst(text):
         return f'VSTPlugin: Library "{lib}" ChunkData "{base64.b64encode(text.encode()).decode()}"'
     mix = "Copy: L=VL R=VR" if vg < 0 else f"Copy: L=L+{vg - 1:.4f}*VL R=R+{vg - 1:.4f}*VR"  # 負號要寫成 +-0.5*VL
-    return (["Copy: VL=L VR=R", "Channel: VL VR", vst("strength=0.000;mode=6;ear=1.000;voc=1"), "Channel: L R"]
-            + (sep or [vst("strength=0.000")]) + ["Channel: all", mix])
+    m6 = "strength=0.000;mode=6;ear=1.000;voc=1" + (f";ai=1;dly={VOX_AI_DELAY:.2f}" if ai else "")
+    return (["Copy: VL=L VR=R", "Channel: VL VR", vst(m6), "Channel: L R"]
+            + ([vst(raw_delay(sep))] if ai else []) + (sep or ([] if ai else [vst("strength=0.000")])) + ["Channel: all", mix])
 SUR_DELAY = 0.010
 SUR_MARGIN = 1.0
 _SUR = {}
@@ -863,6 +1016,10 @@ def focus_gain(a, b):
 
 
 _V4C = {}
+# 緊實：AI 開著時樂器全部走虛擬喇叭（人聲由 AI 分好、自己走），房間反射跟直達聲差不多大 → 整體聽起來鬆散。
+# AI 開著時房間反射整體 ×SPK_TIGHT（−4 dB），補償照新的比例重新拉平（音色、音量不變）；反射的形狀（空間感）不變，只是比較小
+SPK_TIGHT = 0.63
+V4_REFL = [1.0]  # 現在用的反射倍數（write_config 設）
 
 
 def v4_parts(key="studio_spk"):
@@ -916,14 +1073,15 @@ def v4_comp(parts, focus=1.0, ear=0.0):
     補償：人聲走喇叭時＝正中間的聲音（直達聲＋反射）總響應平直。貼耳時人聲不走喇叭（直接給兩耳）→ 改成背景
     （偏左、偏右各種位置的樂器平均）跟原本的混音一樣大（只對正中間時偏一邊的樂器 1–8 kHz 少 1–2 dB、500 Hz 多約 1 dB）"""
     import numpy as np
-    k = (parts["tag"], round(focus, 3), round(ear, 3))
+    rg = V4_REFL[0]
+    k = (parts["tag"], round(focus, 3), round(ear, 3), rg)
     if k not in _V4C:
         f, Dc, fr, n, m, g, Rs = (parts[x] for x in ("f", "Dc", "fr", "n", "m", "g", "Rs"))
-        rl, rr, rm = parts["rl"], parts["rr"], parts["rm"]
+        rl, rr, rm, Rs = rg * parts["rl"], rg * parts["rr"], rg * parts["rm"], rg * Rs
         E2 = (np.abs(Dc[0] + (1 - focus) * rl + focus * rm) ** 2 +
               np.abs(Dc[1] + (1 - focus) * rr + focus * rm) ** 2) / 2  # 正中間：直達聲（擺在 0°，低音兩顆喇叭）＋反射
         if ear > 0:  # 背景：一個聲音放在各個位置（兩耳加起來的能量 ÷ 耳機的），平均
-            M, tau, R0 = parts["M"], parts["tau"], parts["R0"]
+            M, tau, R0 = parts["M"], parts["tau"], rg * parts["R0"]
             f8 = np.fft.rfftfreq(8192, 1 / 96000)
 
             def at(az, e):
@@ -951,7 +1109,9 @@ def v4_comp(parts, focus=1.0, ear=0.0):
                        cf * (1 - g) * am1 + c0 * Rs[:, 1],
                        cf * (g * math.sqrt(2) * a01 + (1 - g) * a31) + c0 * Rs[:, 2],
                        cf * (1 - g) * am0 + c0 * Rs[:, 3]], 1)
-        peak = np.fft.irfft(pk, n, axis=0)[:m], np.fft.irfft(parts["spk"] * c0[:, None], n, axis=0)[:m]
+        # 緊實（反射 ×rg）：整組虛擬喇叭裡的反射也要照比例縮小（parts["Rs"] 是提早 2 ms 的反射 → 移回去再扣），不然峰值多估
+        spk_s = parts["spk"] - (1 - rg) * parts["Rs"] * np.exp(-2j * np.pi * f * 0.002)[:, None]
+        peak = np.fft.irfft(pk, n, axis=0)[:m], np.fft.irfft(spk_s * c0[:, None], n, axis=0)[:m]
         for x in peak:
             x[-960:] *= parts["fade"]
         if len(_V4C) > 8:
@@ -979,7 +1139,7 @@ def v4_files(cfg_dir, key="studio_spk", focus=0.0, ear=0.0):
     if parts is None:
         return {}
     M, tau, refl, tag, mid = parts["M"], parts["tau"], parts["refl"], parts["tag"], parts["mid"]
-    ctag = f"{tag}_f{round(focus * 100)}e{round(ear * 100)}"
+    ctag = f"{tag}_f{round(focus * 100)}e{round(ear * 100)}" + (f"r{round(V4_REFL[0] * 100)}" if V4_REFL[0] != 1 else "")
     out = {}
     for rate in RATES:
         tn, rn, cn = f"sepdir_{tag}_{rate}.bin", f"v4refl_{tag}_{rate}.wav", f"v4comp_{ctag}_{rate}.wav"
@@ -1007,11 +1167,123 @@ def v4_files(cfg_dir, key="studio_spk", focus=0.0, ear=0.0):
     return out
 
 
-def v4_lines(cfg_dir, name, strength, sur, files, focus=0.0, near=1.0, width=1.0, ear=0.0):
+def sep_latency(rate):
+    """外掛的延遲（樣本數；跟 sep.cpp 的 setup 一樣算）：外掛先降到 44.1／48 kHz 再處理 →
+    (1024−1)×倍數＋降、升兩趟半帶濾波器的延遲（352.8 kHz：8758；44.1／48 kHz 沒有降：1023）"""
+    n = sep_frame(rate)[0]
+    s = 0
+    while n >> s > 1024 and s < 4:
+        s += 1
+    d = 1 << s
+    lat = (n // d - 1) * d
+    for i in range(s):
+        back = s - 1 - i
+        lat += 2 * (63 if back == 0 else 13 if back == 1 else 9) * (1 << i)
+    return lat
+
+
+def stage_gains(parts, drop):
+    """往後站：直達聲／反射（正中間的聲音、兩耳、200 Hz–8 kHz 照八度平均）往下 drop dB、總能量不變 → (直達聲倍數, 反射倍數)"""
+    import numpy as np
+    f = parts["f"]
+    b = (f >= 200) & (f <= 8000)
+    w = 1 / f[b]
+    ed = float(((np.abs(parts["Dc"][0][b]) ** 2 + np.abs(parts["Dc"][1][b]) ** 2) * w).sum())
+    er = float(((np.abs(parts["rl"][b]) ** 2 + np.abs(parts["rr"][b]) ** 2) * w).sum())
+    k = 10 ** (-drop / 10)
+    gr = min(2.0, math.sqrt((ed + er) / (k * ed + er)))
+    return math.sqrt(max(0.0, (ed + er - gr * gr * er) / ed)), gr
+
+
+def v4_stage(key):
+    """舞台每一軌的設定 → [dict(k, ch, a, b, gr)]（直達聲：L＋＝a·左＋b·右、R＋＝b·左＋a·右）；資料還沒有 → []"""
+    parts = v4_parts(key)
+    if parts is None:
+        return []
+    out = []
+    for _name, k, ch, wm, drop in AI_STAGE:
+        gd, gr = stage_gains(parts, drop)
+        out.append(dict(k=k, ch=ch, a=gd * (1 + wm) / 2, b=gd * (1 - wm) / 2, gr=gr))
+    return out
+
+
+def v4_voc_files(cfg_dir, key, focus=1.0, near=1.0):
+    """AI 人聲（聽喇叭＋AI）：分出來的人聲中間那一份自己走——正前方的直達聲（低音照兩顆喇叭）＋反射（集中＝兩耳
+    一樣的那份、自然＝一般的反射；near＝反射大小），乘上自己的補償（人聲總響應平直；near 不重新拉平，只讓人聲變乾）
+    → {取樣率: 檔名}（2 聲道＝左耳、右耳，兩個輸入聲道都放人聲）"""
+    import numpy as np
+    parts = v4_parts(key)
+    if parts is None:
+        return {}
+    f, Dc, fr, n, m = (parts[x] for x in ("f", "Dc", "fr", "n", "m"))
+    tag = f"{parts['tag']}_f{round(focus * 100)}n{round(near * 100)}"
+    out, H = {}, None
+    for rate in RATES:
+        fn = f"v4voc_{tag}_{rate}.wav"
+        if not os.path.exists(os.path.join(cfg_dir, fn)):
+            if H is None:
+                R = [(1 - focus) * parts["rl"] + focus * parts["rm"], (1 - focus) * parts["rr"] + focus * parts["rm"]]
+                E = np.sqrt((np.abs(Dc[0] + R[0]) ** 2 + np.abs(Dc[1] + R[1]) ** 2) / 2)
+                inv = 1 / np.maximum(smooth_third(E), 1e-9)
+                lo, hi = np.searchsorted(f, 20), np.searchsorted(f, 20000)
+                inv[:lo], inv[hi:] = inv[lo], inv[hi - 1]
+                c = minphase(np.clip(inv, 0.25, 4) * fr)
+                H = np.stack([np.fft.irfft(c * (Dc[e] + near * R[e]), n)[:m] for e in (0, 1)], 1)
+                H[-960:] *= parts["fade"]
+            write_wav(os.path.join(cfg_dir, fn), _resample(H, rate), rate)
+        out[rate] = fn
+    return out
+
+
+def v4_t0(key):
+    """正前方的耳朵延遲（秒，兩耳平均）：貼耳的人聲跟直達聲對齊用"""
+    parts = v4_parts(key)
+    if parts is None:
+        return 0.0
+    return float(parts["tau"][int(round(0 - V4_AZ0))].mean())
+
+
+def ai_vocal_lines(cfg_dir, name, vg, sep, ear, stems=None):
+    """聽喇叭＋AI：最前面用 AI 把人聲分出來（整條晚 VOX_AI_DELAY 秒；AI 沒在跑時外掛用 DSP 分）。
+    L R 只剩樂器＋人聲的左右差（殘響、和聲：跟樂器一起走喇叭）；VL VR＝直接給兩耳的人聲（貼耳的量）；
+    VML VMR＝人聲中間那份的其他部分（走 v4_voc_files 的直達聲＋反射）。人聲大小 vg 照乘（只聽人聲：樂器拿掉）。
+    stems（舞台）：人聲外掛後面接讀樂器的外掛（stem＝1～4，跟人聲一樣晚），L R 再扣掉 → 剩「其他」；
+    AI 還沒分好的那一軌是 0 → 留在其他裡，加起來永遠是原音"""
+    lib = os.path.join(cfg_dir, name)
+
+    def vst(text):
+        return f'VSTPlugin: Library "{lib}" ChunkData "{base64.b64encode(text.encode()).decode()}"'
+    g = 1.0 if vg < 0 else vg
+    sd, md, ge = g * (1 - ear) / 2, g * (1 - ear) / 2, g * ear
+    out = ["Copy: VL=L VR=R", "Channel: VL VR",
+           vst(f"strength=0.000;mode=6;ear=1.000;voc=1;ai=1;dly={VOX_AI_DELAY:.2f}")]
+    stems = stems if vg >= 0 else None
+    if stems:
+        out.append("Copy: " + " ".join(f"{c}=0.0000*L" for st in stems for c in st["ch"]))
+        for st in stems:
+            out += [f"Channel: {st['ch'][0]} {st['ch'][1]}", vst(f"stem={st['k']};ai=1")]
+    out += ["Channel: L R", vst(raw_delay(sep))] + (sep or []) + ["Channel: all"]
+    out.append("Copy: L=0.0000*L R=0.0000*R" if vg < 0 else "Copy: L=L+-1.0000*VL R=R+-1.0000*VR")
+    if stems:
+        out.append("Copy: L=L" + "".join(f"+-1.0000*{st['ch'][0]}" for st in stems)
+                   + " R=R" + "".join(f"+-1.0000*{st['ch'][1]}" for st in stems))
+    if sd > 0:
+        out.append(f"Copy: L=L+{sd:.4f}*VL+-{sd:.4f}*VR R=R+{sd:.4f}*VR+-{sd:.4f}*VL")
+    if md > 0:
+        out.append(f"Copy: VML={md:.4f}*VL+{md:.4f}*VR VMR={md:.4f}*VL+{md:.4f}*VR")
+    out.append(f"Copy: VL={ge:.4f}*VL VR={ge:.4f}*VR")
+    out += vox_shape_lines(cfg_dir, ["VL", "VR"] + (["VML", "VMR"] if md > 0 else []))
+    return out
+
+
+def v4_lines(cfg_dir, name, strength, sur, files, focus=0.0, near=1.0, width=1.0, ear=0.0, ai=None, stems=None):
     """L R：直接擺位（兩耳直達聲）；PL PR：同一個分解的喇叭訊號 → 摺積反射；SL SR：環境音（環繞開著時）；
     QL QR（人聲集中）：正中間的聲音 → 兩耳一樣的反射；加起來之後 L R 再過補償。
     排布：width＝直接擺位的舞台寬度、near＝正中間的聲音的房間反射大小。
-    貼耳（ear）：VL VR＝正中間的聲音原封不動（mode 6），加在補償之後＝跟耳機模式一樣（沒有頭部量測、房間、補償）"""
+    貼耳（ear）：VL VR＝正中間的聲音原封不動（mode 6），加在補償之後＝跟耳機模式一樣（沒有頭部量測、房間、補償）。
+    ai＝(人聲檔 {取樣率: 檔名}, 有沒有貼耳, 正前方耳朵延遲)：人聲已經由 ai_vocal_lines 分好（VL VR、VML VMR），
+    這裡只對齊外掛的延遲、摺積人聲自己的直達聲＋反射，加在補償之後。
+    stems（舞台，v4_stage）：×gr 加進喇叭訊號（mode 1 之前）→ 房間反射；縮窄、×gd 加進 L R（主要的 mode 4 之前）→ 直達聲"""
     lib = os.path.join(cfg_dir, name)
 
     def vst(text):
@@ -1019,25 +1291,45 @@ def v4_lines(cfg_dir, name, strength, sur, files, focus=0.0, near=1.0, width=1.0
     out = []
     wd = f";width={width:.3f}" if abs(width - 1) > 1e-3 else ""
     ea = f";ear={ear:.3f}" if ear > 0 else ""
+    el_, er_ = ("EL", "ER") if ai else ("VL", "VR")  # 貼耳那一份的聲道（AI 時 VL VR 已經是 AI 的人聲）
     for rate, (tn, rn, cn, mn) in sorted(files.items()):
         fo = f";focus={focus:.3f}" if mn else ""
         nr = f";near={near:.3f}" if mn and abs(near - 1) > 1e-3 else ""
         tb = f";table={os.path.join(cfg_dir, tn)}"
+        nd = sep_latency(rate)  # 外掛的延遲（直達聲那一路）
+        pl = "".join(f"+{st['gr']:.4f}*{st['ch'][0]}" for st in stems or [])
+        pr = "".join(f"+{st['gr']:.4f}*{st['ch'][1]}" for st in stems or [])
         out += [f"If: sampleRate == {rate}",
-                "Copy: PL=L PR=R" + (" SL=L SR=R" if sur else "") + (" QL=L QR=R" if mn else "") + (" VL=L VR=R" if ea else ""),
-                "Channel: L R", vst(f"strength={strength:.3f};mode=4;amb={sur:.3f}{wd}{ea}{tb}"),
+                f"Copy: PL=L{pl} PR=R{pr}" + (" SL=L SR=R" if sur else "") + (" QL=L QR=R" if mn else "")
+                + (f" {el_}=L {er_}=R" if ea else "")]
+        if stems:
+            out.append("Copy: L=L" + "".join(f"+{st['a']:.4f}*{st['ch'][0]}+{st['b']:.4f}*{st['ch'][1]}" for st in stems)
+                       + " R=R" + "".join(f"+{st['b']:.4f}*{st['ch'][0]}+{st['a']:.4f}*{st['ch'][1]}" for st in stems))
+        out += ["Channel: L R", vst(f"strength={strength:.3f};mode=4;amb={sur:.3f}{wd}{ea}{tb}"),
                 "Channel: PL PR", vst(f"strength={strength:.3f};mode=1;amb={sur:.3f}{fo}{ea}")]
         if sur:
             out += ["Channel: SL SR", vst(f"strength={strength:.3f};mode=2;amb={sur:.3f}")]
         if mn:
             out += ["Channel: QL QR", vst(f"strength={strength:.3f};mode=5;amb={sur:.3f}{fo}{nr}{ea}")]
         if ea:
-            out += ["Channel: VL VR", vst(f"strength={strength:.3f};mode=6;amb={sur:.3f}{ea}{tb}")]
+            out += [f"Channel: {el_} {er_}", vst(f"strength={strength:.3f};mode=6;amb={sur:.3f}{ea}{tb}")]
         out += ["Copy: PXL=PL PXR=PR", "Channel: PL PR PXL PXR", f"Convolution: {rn}", "Channel: all"]
         if mn:
             out += ["Channel: QL QR", f"Convolution: {mn}", "Channel: all"]
-        out += ["Copy: L=L+PL+PXR" + ("+QL" if mn else "") + " R=R+PR+PXL" + ("+QR" if mn else ""),
-                "Channel: L R", f"Convolution: {cn}", "Channel: all"] + (["Copy: L=L+VL R=R+VR"] if ea else []) + ["EndIf:"]
+        if ai:
+            vf, vear, t0 = ai
+            if vf:
+                out += ["Channel: VML VMR", f"Delay: {nd} samples", f"Convolution: {vf[rate]}", "Channel: all"]
+            if vear:
+                out += ["Channel: VL VR", f"Delay: {nd + round(t0 * rate)} samples", "Channel: all"]
+        rg = "" if V4_REFL[0] == 1 else f"{V4_REFL[0]:.4f}*"
+        out += [f"Copy: L=L+{rg}PL+{rg}PXR" + (f"+{rg}QL" if mn else "") + f" R=R+{rg}PR+{rg}PXL" + (f"+{rg}QR" if mn else ""),
+                "Channel: L R", f"Convolution: {cn}", "Channel: all"] + ([f"Copy: L=L+{el_} R=R+{er_}"] if ea else [])
+        if ai:
+            add = (["VL"] if ai[1] else []) + (["VML"] if ai[0] else [])
+            if add:
+                out.append("Copy: L=L+" + "+".join(add) + " R=R+" + "+".join(c[:-1] + "R" for c in add))
+        out.append("EndIf:")
     return out
 
 
@@ -1690,6 +1982,66 @@ def youtube_window():
         return True
     user32.EnumWindows(cb, 0)
     return ("YouTube Music" if any("YouTube Music" in t for t in found) else "YouTube") if found else None
+
+
+# 聽音樂的程式（AI 人聲不用暫停）；瀏覽器要看標題是 YouTube Music 才算
+MUSIC_APPS = ("tidal", "spotify", "foobar2000", "musicbee", "aimp", "itunes", "applemusic", "amazon music", "deezer", "qobuz",
+              "roon", "kkbox", "youtube music", "cloudmusic", "qqmusic", "kugou", "audirvana", "jriver", "media center")
+
+
+def is_music_app(name):
+    return any(m in name for m in MUSIC_APPS)
+
+
+def sound_sources(guid):
+    """系統預設輸出是調音台選的裝置時，正在出聲的程式（小寫的執行檔名稱）；系統音效、調音台自己（測試音）不算"""
+    try:
+        from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+        if not guid or not AudioUtilities.GetSpeakers().id.lower().endswith(guid.lower()):
+            return []
+        out, me = [], os.getpid()
+        for sess in AudioUtilities.GetAllSessions():
+            if not sess.Process or sess.ProcessId == me or sess.State != 1:
+                continue
+            if sess._ctl.QueryInterface(IAudioMeterInformation).GetPeakValue() > 0.0005:
+                out.append(sess.Process.name().lower())
+        return out
+    except Exception:
+        return []
+
+
+def music_titles():
+    """音樂程式視窗的標題（大多會寫正在放的歌）→ frozenset；換歌時會變（AI 人聲等換歌才從暫停打開）"""
+    found, names = [], {}
+    user32, k = ctypes.windll.user32, _kernel32()
+
+    def exe(pid):
+        if pid not in names:
+            names[pid] = ""
+            h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if h:
+                buf, n = ctypes.create_unicode_buffer(520), ctypes.wintypes.DWORD(520)
+                if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                    names[pid] = os.path.basename(buf.value).lower()
+                k.CloseHandle(h)
+        return names[pid]
+
+    @ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    def cb(hwnd, _l):
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n and user32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            pid = ctypes.wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if is_music_app(exe(pid.value)) or "YouTube Music" in buf.value:
+                found.append(buf.value)
+        return True
+    try:
+        user32.EnumWindows(cb, 0)
+    except Exception:
+        pass
+    return frozenset(found)
 
 
 def read_tidal_status():
@@ -3127,6 +3479,18 @@ class App:
         SPK_USE["voice"] = s.get("spk_voice") if s.get("spk_voice") in VOICE_MODES else "ear"
         SPK_USE["layout"] = layout_pick(s.get("spk_layout"))
         self.vox_level = tk.IntVar(value=min(max(int(s.get("vox", 0) or 0), 0), len(VOX_LEVELS) - 1))  # 人聲大小
+        ai_refresh()
+        self.vox_ai = tk.BooleanVar(value=bool(s.get("vox_ai", False)) and AI_OK)  # 人聲用本機 AI 分
+        self.vmodel = tk.IntVar(value=min(max(int(s.get("vmodel", 0) or 0), 0), len(VOX_MODELS) - 1))   # AI 人聲模型
+        self.vsep = tk.IntVar(value=min(max(int(s.get("vsep", 0) or 0), 0), len(VOX_SEPS) - 1))   # 分離強度
+        self.vh = tk.IntVar(value=min(max(int(s.get("vheight", 1) or 0), 0), len(VOX_HEIGHTS) - 1))   # 人聲高度
+        self.vt = tk.IntVar(value=min(max(int(s.get("vtone", 2) or 0), 0), len(VOX_TONES) - 1))     # 人聲亮暗
+        SPK_USE["band"] = s.get("spk_band") is not False   # 聽喇叭＋AI：樂器用「舞台」
+        self._vprof, self._ai_model, self.vox_win, self._ai_inst = None, "", None, None
+        self._ai_proc, self._ai_on, self._ai_state = None, False, ""
+        # AI 自動暫停（watch_ai）：暫停的原因（程式名稱）、連續幾次看到別的程式在出聲、最後一次看到的時間、暫停時的歌
+        self._ai_pause, self._ai_vid, self._ai_quiet, self._ai_since = None, 0, 0.0, 0.0
+        self._ai_song, self._ai_newsong = None, False
         self._spk_pop, self._spk_pop_t = None, 0.0
         self._picked = None  # 最後按的風格（聽喇叭模式跟它融合）
         self._sep_name = None
@@ -3424,13 +3788,24 @@ class App:
         self.spk_lbl.config(cursor="hand2")
         self.spk_lbl.bind("<Button-1>", lambda _e: self.spk_menu())
         self.paint_spk()
-        # 人聲大小：直接點（耳機、聽喇叭都能用）
+        # 人聲大小：直接點（耳機、聽喇叭都能用）；小字「AI 關／開」：本機 AI 分人聲，比較準，聲音整體晚約 3 秒
         lab = tk.Frame(g, bg=PANEL)
         lab.grid(row=4, column=0, sticky="w", pady=px(3))
         self.label(lab, "人聲", 10, bold=True).pack(anchor="w")
-        self.label(lab, "大小", 8, SUB).pack(anchor="w")
+        f = tk.Frame(lab, bg=PANEL)
+        f.pack(anchor="w")
+        self.label(f, "AI", 8, SUB).pack(side="left", padx=(0, px(4)))
+        Seg(f, self, self.vox_ai, [(False, "關"), (True, "開")], self.vox_ai_changed, size=7, small=True).pack(side="left")
+        self.vox_lbl = self.label(f, "", 8, SUB)  # AI 的狀態：運作中／等播放……
+        self.vox_lbl.pack(side="left", padx=(px(4), 0))
         Seg(g, self, self.vox_level, [(i, vl[0]) for i, vl in enumerate(VOX_LEVELS)],
             self.vox_changed).grid(row=4, column=1, columnspan=2, sticky="w", padx=px(10))
+        self.paint_vox()
+        # 人聲細節（高度、亮暗、分離強度、AI 模型、安裝／移除 AI）：主視窗只佔一排，點了跳出小視窗
+        self.label(g, "人聲細節", 9, SUB).grid(row=5, column=0, sticky="w", pady=px(2))
+        self.vdetail = Pill(g, self, "", self.open_vox_detail, size=8)
+        self.vdetail.grid(row=5, column=1, columnspan=2, sticky="w", padx=px(10))
+        self.paint_vox_detail()
         g.columnconfigure(1, weight=1)
         row = tk.Frame(c, bg=PANEL)
         row.pack(fill="x", pady=(px(8), 0))
@@ -3974,6 +4349,8 @@ class App:
         self.refresh_format(dev)
         self.refresh_playback(dev)
         self.tray_refresh()
+        self.watch_ai()
+        self.check_ai()
         self.root.after(2000, self.tick)
 
     def refresh_device(self, dev, hf=False):
@@ -4343,6 +4720,12 @@ class App:
         game = DYN_OK and self._pre_game is not None     # 射擊遊戲：爆炸、槍聲壓下來，腳步拉上來
         vg = VOX_LEVELS[int(self.vox_level.get())][1] if DYN_OK and not test else 1.0  # 人聲大小
         vx = vg != 1.0
+        self.set_vox_model()
+        VOX_SHAPE[:] = ([VOX_HEIGHTS[int(self.vh.get())][1], VOX_TONES[int(self.vt.get())][1]] if not test else [0, 0])
+        V4_REFL[0] = 1.0
+        # AI 分離開著（影片、遊戲、語音在出聲時 watch_ai 先暫停：不然整條晚 3 秒）
+        aiw = self.vox_ai.get() and AI_OK and DYN_OK and not test and not self._ai_pause
+        vai = vx and aiw  # 人聲大小用 AI 分（整條晚 VOX_AI_DELAY 秒）
         if vg < 0:
             su = 0.0  # 只聽人聲：環繞的環境音不加回來
         sname = None
@@ -4357,10 +4740,18 @@ class App:
         vfocus = lay[2] if voice != "natural" else 0.0
         vnear, vwidth = (10 ** (lay[3] / 20) if vfocus else 1.0), lay[4]
         vear = lay[6] if voice == "ear" else 0.0
-        xfeed, recon, v4f = {}, {}, {}
+        xfeed, recon, v4f, aiv, stems, hai = {}, {}, {}, None, [], False
         try:
             if cf == SPEAKER and sv and sname and DYN_OK:  # 虛擬喇叭＋分離度：直接擺位
-                v4f = v4_files(self.cfg_dir, skey, vfocus, vear)
+                # AI 開著：人聲由 AI 分好、自己走（樂器那條不再分正中間的聲音 → 集中、貼耳都是 0：
+                # 樂器全部留在虛擬喇叭上，保有空間感）；房間反射 ×SPK_TIGHT（緊實）
+                V4_REFL[0] = SPK_TIGHT if aiw else 1.0
+                v4f = v4_files(self.cfg_dir, skey, *((0.0, 0.0) if aiw else (vfocus, vear)))
+                if aiw and v4f:
+                    aiv = (v4_voc_files(self.cfg_dir, skey, vfocus, vnear) if vear < 1 and vg else {},
+                           vear > 0 and vg != 0, v4_t0(skey))
+                    if STEM_OK and SPK_USE.get("band", True) and vg >= 0:  # 舞台：鼓、貝斯、吉他、鋼琴各自擺
+                        stems = v4_stage(skey)
             xfeed = {} if v4f else ((spk_files(self.cfg_dir, skey) if cf == SPEAKER else {})
                                     or (xfeed_files(self.cfg_dir, cf) if cf else {}))
             recon = recon_files(self.cfg_dir)
@@ -4379,20 +4770,33 @@ class App:
                     sfiles = sur_files(self.cfg_dir)
                 except Exception as e:  # 沒有 numpy 或寫不進去
                     note = note or f"（環繞做不出來：{e}）"
-            if v4f:
+            if v4f and aiv:  # 聽喇叭＋AI：樂器照直接擺位，人聲走 AI 那條（舞台：鼓、貝斯、吉他、鋼琴各自擺）
+                v4 = v4_lines(self.cfg_dir, sname, sv, su if sfiles else 0.0, v4f, 0.0, 1.0, vwidth, 0.0, aiv, stems)
+            elif v4f:
                 v4 = v4_lines(self.cfg_dir, sname, sv, su if sfiles else 0.0, v4f, vfocus, vnear, vwidth, vear)
             elif sv or sfiles:
                 sep = sep_lines(self.cfg_dir, sname, sv, su if sfiles else 0.0)
-            if vx:  # 人聲大小：在最前面（分離度那一步）加減分出來的人聲
-                sep = vox_lines(self.cfg_dir, sname, vg, sep)
+            if aiv:  # 聽喇叭＋AI：最前面分出人聲（人聲大小也在這裡乘）
+                sep = ai_vocal_lines(self.cfg_dir, sname, vg, sep, vear, stems)
+                note = note or (f"（AI 分離：人聲＋舞台（鼓、貝斯、吉他、鋼琴各自擺）；聲音整體晚約 {VOX_AI_DELAY:g} 秒）"
+                                if stems else f"（AI 人聲分離：聲音整體晚約 {VOX_AI_DELAY:g} 秒）")
+            elif aiw and sep:  # 耳機＋AI：人聲不進分離度、環繞（人聲大小也在這裡乘）
+                sep = ai_sep_lines(self.cfg_dir, sname, vg, sep)
+                hai = True
+                note = note or f"（AI 人聲分離：聲音整體晚約 {VOX_AI_DELAY:g} 秒）"
+            elif vx:  # 人聲大小：在最前面（分離度那一步）加減分出來的人聲
+                sep = vox_lines(self.cfg_dir, sname, vg, sep, vai)
+                if vai:
+                    note = note or f"（AI 人聲分離：聲音整體晚約 {VOX_AI_DELAY:g} 秒）"
             if harsh or game:
                 dyn = dyn_lines(self.cfg_dir, sname, harsh, game)
         self._sep_name = sname if sep or v4 or dyn else None
         ear_f = self.lr_comp() if on else []  # 左右耳對齊：補的那一耳多大聲，防破音就多留多少
         need = (true_peak(filters, width, cf, room if files else 0, hires, bool(v4), skey,
-                          vfocus if v4 else 0.0, vear if v4 else 0.0) + SAFETY
+                          vfocus if v4 and not aiv else 0.0, vear if v4 and not aiv else 0.0) + SAFETY
                 + (SEP_MARGIN + (0.5 if sv > 1 else 0) if sep or v4 else 0) + (SUR_MARGIN if sfiles else 0)
-                + (VOX_MARGIN if vg > 1 else 0)
+                + (VOX_MARGIN if vg > 1 else 0) + (STAGE_MARGIN if stems and aiv else 0)
+                + (0.8 * max(0, VOX_SHAPE[1]) + (1.0 if VOX_SHAPE[0] else 0) if aiv or hai else 0)  # 人聲調亮、加高度：多留一點
                 + max([abs(fl[2]) for fl in ear_f], default=0.0))
         if self.loud.get():
             hr, extra = max(0.0, math.ceil(need * 2) / 2), 0.0
@@ -4403,6 +4807,9 @@ class App:
         text = (build_config(filters, width, cf, self.balance.get(), files, extra, hr, xfeed, recon, sep, sfiles, dyn, v4,
                              ear_lines(ear_f) if ear_f else None)
                 if on else build_config([], extra=extra, headroom=hr, recon=recon))
+        if on and sname and (vai or aiv or hai):  # AI：人聲（和舞台的樂器）都拿到 AI 的資料才出聲（最多等到延遲＋0.3 秒）
+            gt = base64.b64encode(f"gate={31 if stems and aiv else 1};gmax={VOX_AI_DELAY + 0.3:.2f}".encode()).decode()
+            text += f'\nChannel: L R\nVSTPlugin: Library "{os.path.join(self.cfg_dir, sname)}" ChunkData "{gt}"\nChannel: all\n'
         if through:  # 不寫 Preamp、不寫任何濾波器 → 訊號原封不動
             text = "# written by headphone tuner\n# passthrough: no processing\n"
         try:
@@ -4427,6 +4834,8 @@ class App:
         except OSError as e:
             self.status.config(text=f"✗ 寫入失敗：{e}", fg=ORANGE)
         self.save_settings()
+        self._ai_on = bool(self._sep_name) and (vai or bool(aiv) or hai)
+        self.ensure_ai(self._ai_on or bool(self._ai_pause))  # 暫停時 AI 程式留著（模型不用重新載入）
         # 舊的殘響檔等 Equalizer APO 換成新設定後再刪（其他裝置正在用的不刪）
         if self._clean_job:
             self.root.after_cancel(self._clean_job)
@@ -4506,9 +4915,6 @@ class App:
     def paint_sur(self):
         pass
 
-    def paint_vox(self):
-        pass
-
     def sur_changed(self):
         opened = self.need_eq()
         self.changed()
@@ -4516,16 +4922,349 @@ class App:
         self.toast(("已打開 EQ　" if opened else "") + f"環繞：{SUR_LEVELS[lv][0]}"
                    + ("（殘響、空間感這些環境音移到身邊兩側後方，樂器和人聲留在前面）" if lv else ""))
 
+    def paint_vox(self):
+        inst = self._ai_inst
+        if inst and not inst["done"]:
+            st = "安裝中：" + inst["msg"]
+        else:
+            st = self._ai_state if self.vox_ai.get() and AI_OK else ""
+            if self._ai_pause and self.vox_ai.get():
+                st = "暫停（" + self._ai_pause + "）"
+            if st == "運作中" and self._ai_model:
+                st += "・" + self._ai_model
+        self.vox_lbl.config(text=st, fg=ACCENT if st.startswith(("運作中", "安裝中")) else SUB if self._ai_pause else ORANGE)
+
+    def watch_ai(self):
+        """AI 在用時（每 2 秒）：影片、遊戲、語音在出聲 → 先暫停 AI（不然整條晚 3 秒，對不上嘴型、按鍵有延遲）；
+        別的程式安靜 10 秒以上、只剩音樂（或什麼都沒在放）→ 打開。音樂還在放時等換歌（音樂程式的視窗標題變了）
+        才打開：多出來的 3 秒空白落在歌跟歌中間，不會切在歌的中間"""
+        if not (self.vox_ai.get() and AI_OK):
+            if self._ai_pause:
+                self._ai_pause = None
+                self.paint_vox()
+            self._ai_vid = 0
+            return
+        if not (self._ai_on or self._ai_pause):
+            self._ai_vid = 0
+            return
+        music, other = False, []
+        for n in sound_sources(self.dev_guid):
+            if is_music_app(n):
+                music = True
+            elif n in BROWSERS and youtube_window() == "YouTube Music":
+                music = True
+            else:
+                other.append(n)
+        now = time.time()
+        if other:
+            self._ai_quiet = now
+            self._ai_vid += 1
+            if not self._ai_pause and self._ai_vid >= 2:  # 連續兩次（2–4 秒）：訊息提示音之類的短聲音不算
+                self._ai_pause = BROWSERS.get(other[0]) or other[0].rsplit(".", 1)[0]
+                self._ai_song, self._ai_newsong = music_titles(), False
+                self.write_config()
+                self.paint_vox()
+                self.toast(f"AI 人聲先暫停：{self._ai_pause} 在出聲（影片、遊戲、語音不會晚 {VOX_AI_DELAY:g} 秒）；"
+                           "只剩音樂時自動打開", 4000)
+            return
+        self._ai_vid = 0
+        if not self._ai_pause:
+            return
+        if music and music_titles() != self._ai_song:
+            self._ai_newsong = True
+        # 音樂一直放、標題都沒變（有些程式標題不寫歌名）：安靜 10 分鐘後也打開
+        if now - self._ai_quiet > 10 and (not music or self._ai_newsong or now - self._ai_quiet > 600):
+            self._ai_pause = None
+            self.write_config()
+            self.paint_vox()
+            self.toast("AI 人聲分離：繼續（只剩音樂在放）", 2500)
+
+    def cur_style_name(self):
+        idx = self._picked if self._picked is not None and 0 <= self._picked < len(STYLES) else self.current_style()
+        return STYLES[idx][0] if idx is not None and idx >= 0 else ""
+
+    def set_vox_model(self):
+        """決定 AI 人聲模型（跟風格：很密的曲風用少殘渣）、分離強度（有把握才拉的門檻）→ 寫給 AI 程式（有變才寫）"""
+        mode = VOX_MODELS[int(self.vmodel.get())][1]
+        want = ("clean" if self.cur_style_name() in DENSE_STYLES else "std") if mode == "auto" else mode
+        if want == "clean" and AI_OK and not ai_have(AI_FILES[1][0]):
+            want = "std"
+        prof = {"vocal": want, "sep": int(self.vsep.get())}
+        if prof != self._vprof and os.path.isdir(AI_DIR):
+            self._vprof = prof
+            try:
+                with open(os.path.join(AI_DIR, "vox_profile.json"), "w", encoding="utf-8") as f:
+                    json.dump(prof, f)
+            except OSError:
+                pass
+        return want
+
+    def paint_vox_detail(self):
+        self.vdetail.config(text=f"高度 {VOX_HEIGHTS[int(self.vh.get())][0]}・{VOX_TONES[int(self.vt.get())][0]}・"
+                                 f"分離 {VOX_SEPS[int(self.vsep.get())][0]}・模型 {VOX_MODELS[int(self.vmodel.get())][0]}　›")
+
+    def open_vox_detail(self):
+        """人聲細節的小視窗，貼在按鈕下面：高度、亮暗、分離強度、AI 模型（後三個要開 AI），安裝／移除 AI"""
+        if self.vox_win and self.vox_win.winfo_exists():
+            self.vox_win.destroy()
+            self.vox_win = None
+            return
+        px = self.px
+        t = self.vox_win = tk.Toplevel(self.root)
+        t.title("人聲細節")
+        t.configure(bg=PANEL, padx=px(16), pady=px(12))
+        t.resizable(False, False)
+        t.transient(self.root)
+        for row, (name, var, items) in enumerate((("人聲高度", self.vh, VOX_HEIGHTS), ("人聲亮暗", self.vt, VOX_TONES),
+                                                  ("分離強度", self.vsep, VOX_SEPS), ("AI 模型", self.vmodel, VOX_MODELS))):
+            self.label(t, name, 9, SUB).grid(row=row, column=0, sticky="w", pady=px(4))
+            Seg(t, self, var, [(i, n) for i, (n, _) in enumerate(items)], self.shape_changed, size=8).grid(
+                row=row, column=1, sticky="w", padx=(px(12), 0))
+        self.label(t, "高度、亮暗、分離強度、AI 模型都只動 AI 分出來的人聲（要把「人聲」的 AI 打開）。\n"
+                      "分離強度越弱越只拉 AI 很確定的人聲：混進人聲的樂器（殘渣）越少。\n"
+                      "AI 模型「跟風格」：搖滾、金屬這類很密的曲風用「少殘渣」，其他用「標準」",
+                   8, SUB, justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+        row = tk.Frame(t, bg=PANEL)
+        row.grid(row=5, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+        if AI_OK:
+            mb = sum(os.path.getsize(os.path.join(AI_DIR, *r.split("/"))) for r, _u, _m in AI_FILES if ai_have(r)) / 1e6
+            self.label(row, f"AI 人聲：已安裝（模型 {mb / 1000:.1f} GB）", 9).pack(side="left")
+            Pill(row, self, "移除", self.ai_remove, size=9).pack(side="left", padx=(px(8), 0))
+        else:
+            busy = self._ai_inst and not self._ai_inst["done"]
+            self.label(row, "AI 人聲：安裝中…" if busy else "AI 人聲：還沒安裝（要 NVIDIA 顯示卡）", 9).pack(side="left")
+            if not busy:
+                Pill(row, self, "安裝", self.ai_install, primary=True, size=9).pack(side="left", padx=(px(8), 0))
+        t.update_idletasks()
+        x = self.vdetail.winfo_rootx()
+        y = self.vdetail.winfo_rooty() + self.vdetail.winfo_height() + px(4)
+        y = min(y, self.root.winfo_screenheight() - t.winfo_reqheight() - px(60))
+        t.geometry(f"+{x}+{max(0, y)}")
+
+    def shape_changed(self):
+        self.paint_vox_detail()
+        opened = self.need_eq()
+        self.changed()
+        want = self.set_vox_model()
+        msg = (f"人聲高度：{VOX_HEIGHTS[int(self.vh.get())][0]}　亮暗：{VOX_TONES[int(self.vt.get())][0]}"
+               f"　AI 模型：{VOX_MODELS[int(self.vmodel.get())][0]}（現在：{VOX_MODEL_NAMES[want]}）"
+               f"　分離強度：{VOX_SEPS[int(self.vsep.get())][0]}")
+        if not (self.vox_ai.get() and AI_OK):
+            msg += "　（要把「人聲」的 AI 打開才有作用）"
+        self.toast(("已打開 EQ　" if opened else "") + msg, 2500)
+
     def vox_changed(self):
         if not DYN_OK:
             self.vox_level.set(0)
             self.toast("人聲大小要用新版的分離度外掛（重新安裝）")
             return
         opened = self.need_eq()
+        self.paint_vox()
         self.changed()
         lv = int(self.vox_level.get())
-        self.toast(("已打開 EQ　" if opened else "") + "人聲：" + VOX_LEVELS[lv][0]
-                   + ("", "（+3 dB：看電影的對白、小聲聽歌比較清楚）", "（−6 dB）", "（伴唱）", "（聽寫歌詞、練唱）")[lv])
+        msg = "人聲：" + VOX_LEVELS[lv][0] + ("", "（+3 dB：看電影的對白、小聲聽歌比較清楚）", "（−6 dB）", "（伴唱）",
+                                            "（聽寫歌詞、練唱）")[lv]
+        if lv and not (self.vox_ai.get() and AI_OK) and has_nvidia():
+            msg += "　想分得更準：左邊小字的 AI 選「開」"
+        self.toast(("已打開 EQ　" if opened else "") + msg, 2500)
+
+    def vox_ai_changed(self):
+        if self.vox_ai.get() and not AI_OK:
+            self.vox_ai.set(False)
+            self.ai_install()
+            return
+        opened = self.need_eq()
+        self._ai_pause, self._ai_vid = None, 0
+        self.paint_vox()
+        self.changed()
+        if self.vox_ai.get():
+            msg = f"AI 人聲分離：開（本機 AI、用顯示卡；聲音整體晚約 {VOX_AI_DELAY:g} 秒，影片、遊戲在出聲時自動暫停）"
+            if not (int(self.vox_level.get()) or int(self.sep_level.get()) or int(self.sur_level.get())):
+                msg += "　人聲大小、分離度、環繞有開一個才會用到"
+        else:
+            msg = "AI 人聲分離：關（改回一般的分法，不延遲）"
+        self.toast(("已打開 EQ　" if opened else "") + msg, 3500)
+
+    def check_ai(self):
+        """AI 人聲在用時（每 2 秒）：讀外掛和 AI 程式的共用記憶體，小字顯示有沒有真的接上；AI 程式不見了就重開"""
+        if self._ai_inst and not self._ai_inst["done"]:
+            self.paint_vox()
+            return
+        if not (self._sep_name and self._ai_on):
+            if self._ai_state:
+                self._ai_state = ""
+                self.paint_vox()
+            return
+        p = self._ai_proc
+        if p is None or p.poll() is not None:
+            self.ensure_ai(True)
+        state = "等播放"
+        k = ctypes.WinDLL("kernel32")
+        k.OpenFileMappingW.restype = k.MapViewOfFile.restype = ctypes.c_void_p
+        k.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        k.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+        k.UnmapViewOfFile.argtypes = k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.GetTickCount64.restype = ctypes.c_uint64
+        h = k.OpenFileMappingW(4, False, r"Global\HPTunerVoxAI2")  # FILE_MAP_READ；只看音效程序建的那份
+        if h:
+            v = k.MapViewOfFile(h, 4, 0, 0, 256)
+            if v:
+                f = (ctypes.c_int64 * 10).from_address(v)
+                owner, delay, inw, outw, beat = f[2], f[5], f[6], f[8], f[9]
+                k.UnmapViewOfFile(v)
+                if owner:
+                    state = ("啟動中" if k.GetTickCount64() - beat > 3000 else
+                             "運作中" if outw >= inw - delay else "顯示卡忙")
+            k.CloseHandle(h)
+        m = {"std": "標準", "clean": "少殘渣"}.get(ai_status().get("model"), "")
+        if state != self._ai_state or m != self._ai_model:
+            self._ai_state, self._ai_model = state, m
+            self.paint_vox()
+
+    def ensure_ai(self, want):
+        """AI 人聲程式：要用就開（跟著調音台，調音台關了它自己結束）、不用就關（不佔顯示卡）"""
+        p = self._ai_proc
+        alive = p is not None and p.poll() is None
+        if want and not alive:
+            try:
+                self._ai_proc = subprocess.Popen([sys.executable, AI_SCRIPT, "--serve", "--parent", str(os.getpid())],
+                                                 cwd=AI_DIR, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError as e:
+                self.status.config(text=f"AI 人聲程式開不起來：{e}", fg=ORANGE)
+        elif not want and alive:
+            p.terminate()
+            self._ai_proc = None
+
+    def ai_install(self):
+        """安裝 AI 人聲（使用者按了才裝）：PyTorch 顯示卡版＋小套件裝進調音台自己的 Python，三個模型下載到 AI人聲\\。
+        裝好自動打開 AI"""
+        if self._ai_inst and not self._ai_inst["done"]:
+            return
+        if not os.path.exists(AI_SCRIPT):
+            messagebox.showinfo("AI 人聲", "找不到 AI人聲\\vox_ai.py：請用新版的安裝程式重新安裝。", parent=self.root)
+            return
+        if not has_nvidia():
+            messagebox.showinfo("AI 人聲", "AI 人聲要用 NVIDIA 顯示卡即時運算（建議顯示卡記憶體 8 GB 以上），"
+                                "這台電腦沒有偵測到 NVIDIA 顯示卡。\n\n沒有 AI 時，人聲大小、分離度照樣能用（用一般的分法）。",
+                                parent=self.root)
+            return
+        mb = sum(m for r, _u, m in AI_FILES if not ai_have(r))
+        pkgs = not ai_pkgs_ready()
+        where = "調音台自己的資料夾裡、不影響電腦裡其他程式" if sim_uv() else "你的 Python 裡"
+        if not messagebox.askokcancel("安裝 AI 人聲", (
+                "AI 人聲用本機的 AI 模型（BS-RoFormer）把人聲和樂器分開，比一般的分法準很多：人聲大小、去人聲、"
+                "分離度、聽喇叭的「舞台」（鼓、貝斯、吉他、鋼琴各自擺）都會用到。開著時聲音整體晚約 3 秒"
+                "（影片、遊戲在出聲時會自動暫停）。\n\n要另外下載：\n"
+                + ("・PyTorch（顯示卡版）：約 3 GB，裝好約 5 GB\n" if pkgs else "")
+                + (f"・三個 AI 模型：約 {mb / 1000:.1f} GB（從原作者公開的地方下載：UVR 模型庫、Hugging Face）\n" if mb else "")
+                + f"\n都裝在{where}；之後隨時可以在「人聲細節」移除。下載時間看網路速度，裝好會自動打開。\n\n要安裝嗎？"),
+                parent=self.root):
+            return
+        inst = self._ai_inst = dict(done=False, ok=False, msg="準備中", err="")
+
+        def work():
+            env = {**os.environ, "UV_NO_CACHE": "1", "PYTHONIOENCODING": "utf-8", "PIP_NO_INPUT": "1"}
+            try:
+                os.makedirs(AI_DIR, exist_ok=True)
+                with open(AI_INSTALL_LOG, "w", encoding="utf-8") as log:
+                    if pkgs:
+                        uv = sim_uv()
+                        base = ([uv, "pip", "install", "--python", sim_python()] if uv else
+                                [sim_python(), "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir"])
+                        for i, cmd in enumerate((base + ["torch", "torchaudio", "--index-url", TORCH_INDEX + "cu128"],
+                                                 base + list(AI_PIP))):
+                            inst["msg"] = "下載 PyTorch（約 3 GB）" if i == 0 else "安裝小套件"
+                            log.write("> " + " ".join(cmd) + "\n")
+                            log.flush()
+                            r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=APP_DIR,
+                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                            if r.returncode:
+                                raise RuntimeError(last_line(AI_INSTALL_LOG) or f"結束碼 {r.returncode}")
+                    total = sum(m for r, _u, m in AI_FILES if not ai_have(r)) or 1
+                    done = 0
+                    for rel, url, m in AI_FILES:
+                        dst = os.path.join(AI_DIR, *rel.split("/"))
+                        if os.path.exists(dst):
+                            continue
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        log.write(f"> 下載 {url}\n")
+                        log.flush()
+                        req = urllib.request.Request(url, headers={"User-Agent": "HeadphoneTuner"})
+                        got = 0
+                        with urllib.request.urlopen(req, timeout=60) as resp, open(dst + ".part", "wb") as fh:
+                            size = int(resp.headers.get("Content-Length") or 0)
+                            while True:
+                                b = resp.read(1 << 20)
+                                if not b:
+                                    break
+                                fh.write(b)
+                                got += len(b)
+                                inst["msg"] = f"下載 AI 模型 {(done + got / 1e6) / total * 100:.0f}%"
+                        if size and got != size:
+                            raise RuntimeError(f"{os.path.basename(dst)} 沒下載完整（{got}/{size} bytes）")
+                        os.replace(dst + ".part", dst)
+                        done += m
+                inst["ok"] = True
+            except Exception as e:
+                inst["err"] = str(e)[:300]
+            inst["done"] = True
+        threading.Thread(target=work, daemon=True).start()
+        self.paint_vox()
+        self.root.after(1000, self.ai_install_watch)
+
+    def ai_install_watch(self):
+        inst = self._ai_inst
+        if not inst["done"]:
+            self.paint_vox()
+            self.root.after(1000, self.ai_install_watch)
+            return
+        ai_refresh()
+        if self.vox_win and self.vox_win.winfo_exists():
+            self.vox_win.destroy()
+        if inst["ok"] and AI_OK:
+            self.vox_ai.set(True)
+            self.vox_ai_changed()
+            self.toast("AI 人聲裝好了，已經打開", 3000)
+        else:
+            self.paint_vox()
+            messagebox.showerror("AI 人聲", f"安裝失敗：{inst['err'] or '套件或模型不完整'}\n\n詳細紀錄在 {AI_INSTALL_LOG}",
+                                 parent=self.root)
+
+    def ai_remove(self):
+        """移除 AI：刪掉模型、AI 用的套件（房間模擬也要用的 PyTorch 留著）"""
+        sim = sim_ready()
+        if not messagebox.askokcancel("移除 AI 人聲", "刪掉 AI 模型（約 1.5 GB）" + ("和 PyTorch（約 5 GB）" if not sim else "")
+                                      + "？之後要用再裝就好。" + ("\n（PyTorch 房間模擬也在用，先留著）" if sim else ""),
+                                      parent=self.vox_win or self.root):
+            return
+        if self.vox_win and self.vox_win.winfo_exists():
+            self.vox_win.destroy()
+        self.vox_ai.set(False)
+        self._ai_on = False
+        self.write_config()
+        self.ensure_ai(False)
+        pkgs = ["torchaudio", "einops", "rotary-embedding-torch"] + ([] if sim else ["torch"])
+        uv = sim_uv()
+        cmd = ([uv, "pip", "uninstall", "--python", sim_python()] if uv else [sim_python(), "-m", "pip", "uninstall", "-y"]) + pkgs
+
+        def work():
+            time.sleep(2)  # AI 程式關掉、放開模型檔
+            import shutil
+            for rel, _u, _m in AI_FILES:
+                try:
+                    os.remove(os.path.join(AI_DIR, *rel.split("/")))
+                except OSError:
+                    pass
+            for d in ("bs_roformer_sw", "bs_roformer_resurrection"):
+                shutil.rmtree(os.path.join(AI_DIR, d), ignore_errors=True)
+            try:
+                subprocess.run(cmd, capture_output=True, cwd=APP_DIR, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except OSError:
+                pass
+            ai_refresh()
+        threading.Thread(target=work, daemon=True).start()
+        self.paint_vox()
+        self.toast("AI 人聲移除了", 2500)
 
     def layout(self):
         """現在的排布 (代號, 名稱, 集中, 近 dB, 寬, 說明, 貼耳)：跟著風格（最後按的那個風格），或自己挑的那個"""
@@ -4942,6 +5681,17 @@ class App:
             lay = self.layout()
             self.toast(f"排布：跟風格（現在「{lay[1]}」：{lay[5]}）" if v == "auto" else f"排布：{lay[1]}（{lay[5]}）", 3000)
 
+        band_txt = {True: "舞台：AI 把鼓、貝斯、吉他、鋼琴分開，鼓、貝斯在正中間、往前站（有力），吉他、鋼琴照錄音的位置；"
+                          "都還在虛擬喇叭上、有房間聲（要開「人聲」的 AI）",
+                    False: "一起擺：樂器照錄音原本的位置一起放在喇叭上"}
+
+        def set_band(v):
+            self.spk_menu_close()
+            SPK_USE["band"] = v
+            self.changed()
+            self.toast("樂器：" + band_txt[v].split("：", 1)[0]
+                       + ("" if not v or (self.vox_ai.get() and STEM_OK) else "（要把「人聲」的 AI 打開才有作用）"), 3000)
+
         def lay_txt(v):
             if v != "auto":
                 return f"{LAYOUTS[v][0]}：{LAYOUTS[v][4]}（每種風格都用這個）"
@@ -4954,7 +5704,9 @@ class App:
                  SPK_USE.get("voice", "ear"), set_voice, lambda v: voice_txt[v]),
                 (f"排布（分離度開著時才有作用；現在「{self.layout()[1]}」）",
                  (("跟風格", "auto"),) + tuple((val[0], k) for k, val in LAYOUTS.items()),
-                 layout_pick(SPK_USE.get("layout")), set_layout, lay_txt)):
+                 layout_pick(SPK_USE.get("layout")), set_layout, lay_txt),
+                ("樂器（「人聲」的 AI 開著時才有作用）", (("舞台", True), ("一起擺", False)),
+                 SPK_USE.get("band", True) is not False, set_band, lambda v: band_txt[v])):
             self.label(inner, title, 9, SUB).pack(anchor="w", pady=(px(8), 0))
             vg = tk.Frame(inner, bg=PANEL)
             vg.pack(anchor="w", pady=(px(4), 0))
@@ -5862,6 +6614,8 @@ class App:
                 "head": current_head(),
                 "smooth": int(self.smooth.get()), "spk_mode": self.spk_mode, "spk_room": SPK_USE["room"],
                 "spk_voice": SPK_USE["voice"], "spk_layout": SPK_USE["layout"], "vox": int(self.vox_level.get()),
+                "vox_ai": self.vox_ai.get(), "vheight": int(self.vh.get()), "vtone": int(self.vt.get()),
+                "vsep": int(self.vsep.get()), "vmodel": int(self.vmodel.get()), "spk_band": SPK_USE.get("band", True),
                 "pre_game": list(self._pre_game) if self._pre_game else None,
                 "pref": {**self.pref_data, "on": self.pref_on.get()} if self.pref_data else {}, "tray_tip": self.tray_tip}
         try:
@@ -5918,6 +6672,7 @@ class App:
         if self._auto_job:
             self.autosave()
         self.tray.close()
+        self.ensure_ai(False)
         if restart:
             single = globals().get("_single")
             if single:
